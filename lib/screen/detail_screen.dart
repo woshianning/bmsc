@@ -52,6 +52,23 @@ class _DetailScreenState extends State<DetailScreen>
   // getCommentData，若只缓存结果，首包返回前的多次 rebuild 会发出
   // 完全相同的评论请求（真机日志同一秒内 4~5 次），既浪费又易触发风控。
   final Map<String, Future<CommentData?>> _commentInFlight = {};
+  // bvid -> aid 兜底缓存：懒解析源/dummy 源/旧播放列表可能没有 aid，
+  // 本地 meta 表在播放时已缓存，用它补出 aid 让评论/收藏可用。
+  final Map<String, int> _aidCache = {};
+
+  Future<int?> _resolveAid(String? aid, String? bvid) async {
+    if (aid != null) {
+      final parsed = int.tryParse(aid);
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    if (bvid == null || bvid.isEmpty) return null;
+    final cached = _aidCache[bvid];
+    if (cached != null) return cached;
+    final meta = await DatabaseManager.getMeta(bvid);
+    if (meta == null || meta.aid <= 0) return null;
+    _aidCache[bvid] = meta.aid;
+    return meta.aid;
+  }
 
   Future<CommentData?> _fetchCommentCount(String aid) async {
     try {
@@ -1295,51 +1312,73 @@ class _DetailScreenState extends State<DetailScreen>
       stream: _audioService!.player.sequenceStateStream,
       builder: (context, snapshot) {
         final src = snapshot.data?.currentSource;
-        final aid = src?.tag.extras['aid']?.toString();
+        final rawAid = src?.tag.extras['aid']?.toString();
+        final bvid = src?.tag.extras['bvid'] as String?;
 
-        Future<CommentData?> getCommentData(String aid) {
-          if (_commentCache.containsKey(aid)) {
-            return Future.value(_commentCache[aid]);
-          }
-          // 复用进行中的请求，避免同一 aid 在首包返回前被重复拉取。
-          final inflight = _commentInFlight[aid];
-          if (inflight != null) return inflight;
-          final future = _fetchCommentCount(aid);
-          _commentInFlight[aid] = future;
-          return future;
-        }
+        // 懒解析源/dummy 源/旧播放列表可能只有 bvid、aid=0，用本地 meta
+        // 兜底解析出真实 aid，否则评论数为空且点击无反应。
+        return FutureBuilder<int?>(
+          future: _resolveAid(rawAid, bvid),
+          builder: (context, aidSnapshot) {
+            final aid = aidSnapshot.data?.toString();
 
-        return InkWell(
-          onTap: aid == null
-              ? null
-              : () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => CommentScreen(
-                        aid: aid,
+            Future<CommentData?> getCommentData(String aid) {
+              if (_commentCache.containsKey(aid)) {
+                return Future.value(_commentCache[aid]);
+              }
+              // 复用进行中的请求，避免同一 aid 在首包返回前被重复拉取。
+              final inflight = _commentInFlight[aid];
+              if (inflight != null) return inflight;
+              final future = _fetchCommentCount(aid);
+              _commentInFlight[aid] = future;
+              return future;
+            }
+
+            return InkWell(
+              onTap: aid == null
+                  ? null
+                  : () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => CommentScreen(
+                            aid: aid,
+                          ),
+                        ),
                       ),
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.comment_outlined,
+                      size: isSmallScreen ? 22 : 24,
                     ),
-                  ),
-          borderRadius: BorderRadius.circular(8),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  Icons.comment_outlined,
-                  size: isSmallScreen ? 22 : 24,
-                ),
-                const SizedBox(height: 4),
-                if (aid != null)
-                  FutureBuilder<CommentData?>(
-                    future: getCommentData(aid),
-                    builder: (context, snapshot) {
-                      final count = snapshot.data?.cursor?.allCount ?? 0;
-                      return Text(
-                        count > 10000
-                            ? '${(count / 10000).toStringAsFixed(1)}万'
-                            : count.toString(),
+                    const SizedBox(height: 4),
+                    if (aid != null)
+                      FutureBuilder<CommentData?>(
+                        future: getCommentData(aid),
+                        builder: (context, snapshot) {
+                          final count = snapshot.data?.cursor?.allCount ?? 0;
+                          return Text(
+                            count > 10000
+                                ? '${(count / 10000).toStringAsFixed(1)}万'
+                                : count.toString(),
+                            style: TextStyle(
+                              fontSize: isSmallScreen ? 8 : 10,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurface
+                                  .withValues(alpha: 0.6),
+                            ),
+                          );
+                        },
+                      )
+                    else
+                      Text(
+                        '评论',
                         style: TextStyle(
                           fontSize: isSmallScreen ? 8 : 10,
                           color: Theme.of(context)
@@ -1347,23 +1386,12 @@ class _DetailScreenState extends State<DetailScreen>
                               .onSurface
                               .withValues(alpha: 0.6),
                         ),
-                      );
-                    },
-                  )
-                else
-                  Text(
-                    '评论',
-                    style: TextStyle(
-                      fontSize: isSmallScreen ? 8 : 10,
-                      color: Theme.of(context)
-                          .colorScheme
-                          .onSurface
-                          .withValues(alpha: 0.6),
-                    ),
-                  )
-              ],
-            ),
-          ),
+                      )
+                  ],
+                ),
+              ),
+            );
+          },
         );
       },
     );

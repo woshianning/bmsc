@@ -1026,6 +1026,12 @@ class AudioService {
       // 等待锁期间占位源可能已被移除，重新确认后再插入。
       if (_indexOfInPlaylist(dummy) == null) return;
       final isCurrent = identical(player.sequenceState.currentSource, dummy);
+      // 把 meta 里的 aid 补进 tag：评论/收藏/字幕都依赖 extras['aid']，
+      // dummy 源原本只有 bvid，恢复播放列表后 aid 会存成 0，评论失效。
+      // meta 在 playByBvids 前已由 getMetas 缓存，这里是本地查询。
+      final meta = await DatabaseManager.getMeta(bvid);
+      // 再确认一次：await 期间占位源可能已被移除。
+      if (_indexOfInPlaylist(dummy) == null) return;
       // 用与 playByBvids 未缓存项一致的方式重建（cid=0 懒解析首个分P），
       // 去掉 dummy 标记，避免解析后的真实源再被当作占位源处理。
       final fresh = LazyAudioSource(
@@ -1038,7 +1044,10 @@ class AudioService {
           artUri: tag.artUri,
           artist: tag.artist,
           duration: tag.duration,
-          extras: {'bvid': bvid},
+          extras: {
+            'bvid': bvid,
+            if (meta != null && meta.aid > 0) 'aid': meta.aid,
+          },
         ),
       );
       _playlistShuffleOrder.anchorAfter(dummyIdx);
@@ -1190,7 +1199,9 @@ class AudioService {
               artUri: Uri.tryParse(meta.artUri),
               artist: meta.artist,
               duration: Duration(seconds: meta.duration),
-              extras: {'bvid': meta.bvid},
+              // 补上 aid：评论/收藏/字幕依赖 extras['aid']，只写 bvid 会让
+              // 这些歌恢复后 aid=0，评论数为空且点击无反应。
+              extras: {'bvid': meta.bvid, 'aid': meta.aid},
             ),
           ));
         } else {

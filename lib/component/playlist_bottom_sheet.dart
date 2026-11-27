@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show lerpDouble;
 
+import 'package:bmsc/audio/audio_player_ext.dart';
 import 'package:bmsc/model/fav.dart';
 import 'package:bmsc/service/audio_service.dart';
 import 'package:bmsc/service/bilibili_service.dart';
@@ -478,7 +479,8 @@ class _PlaylistBottomSheetState extends State<PlaylistBottomSheet> {
           await service.mutatePlaylist(() async {
             final i = service.playlist.children.indexOf(target);
             if (i >= 0) {
-              await service.player.seek(Duration.zero, index: i);
+              // 带超时的 seek：锁内挂起会泄漏 _hijacking，导致后续所有切歌失效。
+              await service.player.seekGuarded(Duration.zero, index: i);
             }
           });
           await service.player.play();

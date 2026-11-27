@@ -405,6 +405,18 @@ class _PlayerAudioHandler extends BaseAudioHandler
   List<int> _effectiveIndicesInv = [];
 
   Future<AudioPlayerPlatform> get _player => _playerCompleter.future;
+
+  /// 后台媒体会话转发的 seek 同样需要超时兜底：边下边播的音源卡住时
+  /// seek 会永久等待加载，堵死 just_audio 的串行命令队列，表现为通知栏
+  /// 切歌/拖动进度后整个播放器无响应。超时只放弃等待，让会话命令返回。
+  Future<void> _seekGuarded(SeekRequest request) async {
+    try {
+      await (await _player).seek(request).timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // 吞掉超时/异常，避免媒体会话卡在未完成的控制请求上。
+    }
+  }
+
   int? index;
   MediaItem? get currentMediaItem =>
       index != null && index! >= 0 && index! < currentQueue.length
@@ -525,8 +537,10 @@ class _PlayerAudioHandler extends BaseAudioHandler
           SetSkipSilenceRequest request) async =>
       await (await _player).setSkipSilence(request);
 
-  Future<SeekResponse> customPlayerSeek(SeekRequest request) async =>
-      await (await _player).seek(request);
+  Future<SeekResponse> customPlayerSeek(SeekRequest request) async {
+    await _seekGuarded(request);
+    return SeekResponse();
+  }
 
   Future<SetShuffleOrderResponse> customSetShuffleOrder(
       SetShuffleOrderRequest request) async {
@@ -684,8 +698,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> skipToQueueItem(int index) async {
-    await (await _player)
-        .seek(SeekRequest(position: Duration.zero, index: index));
+    await _seekGuarded(SeekRequest(position: Duration.zero, index: index));
   }
 
   @override
@@ -739,7 +752,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> seek(Duration position) async =>
-      await (await _player).seek(SeekRequest(position: position));
+      await _seekGuarded(SeekRequest(position: position));
 
   @override
   Future<void> setSpeed(double speed) async {
@@ -818,7 +831,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
       newPosition = duration;
     }
     // Perform the jump via a seek.
-    await (await _player).seek(SeekRequest(position: newPosition));
+    await _seekGuarded(SeekRequest(position: newPosition));
   }
 
   /// Begins or stops a continuous seek in [direction]. After it begins it will

@@ -949,7 +949,7 @@ class _DetailScreenState extends State<DetailScreen>
           // 播放完毕且队列恰被清空的竞争窗口下 effectiveIndices 为空
           final idx = player.effectiveIndices.firstOrNull;
           if (idx != null) {
-            player.seek(Duration.zero, index: idx);
+            player.seekGuarded(Duration.zero, index: idx);
           }
         },
       );
@@ -1918,7 +1918,7 @@ class _DetailScreenState extends State<DetailScreen>
                                   child: GestureDetector(
                                 onTap: () {
                                   // 点击歌词跳转到对应时间
-                                  _audioService!.player.seek(
+                                  _audioService!.player.seekGuarded(
                                       Duration(milliseconds: subtitle.from));
                                 },
                                 child: Text(
@@ -1981,7 +1981,7 @@ class _PositionProgressBar extends StatelessWidget {
             progress: state.$1,
             buffered: state.$2,
             total: state.$3 ?? Duration.zero,
-            onSeek: player.seek,
+            onSeek: player.seekGuarded,
             barHeight: 5,
             timeLabelTextStyle: TextStyle(
               color: Theme.of(context).colorScheme.primary,

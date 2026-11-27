@@ -585,7 +585,10 @@ class AudioService {
         _watchdogStallTicks = 0;
         return;
       }
-      if (position != _watchdogLastPosition) {
+      // 按整秒比较：just_audio 的 position 在暂停/命令队列堵塞时仍可能有
+      // 毫秒级抖动，直接比较 Duration 会误判为「进度在前进」而永不触发
+      // watchdog（日志里表现为 integer 秒数恒定但 watchdog 沉默）。
+      if (position.inSeconds != _watchdogLastPosition.inSeconds) {
         // 进度在前进，音源正常。
         _watchdogLastPosition = position;
         _watchdogStallTicks = 0;

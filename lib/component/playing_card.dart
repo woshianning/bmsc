@@ -91,7 +91,7 @@ class _PlayingCardState extends State<PlayingCard> {
           return ProgressBar(
             progress: snapshot.data ?? Duration.zero,
             total: duration,
-            onSeek: player.seek,
+            onSeek: player.seekGuarded,
             barHeight: 2,
             baseBarColor: colorScheme.surfaceDim,
             progressBarColor: colorScheme.primary,

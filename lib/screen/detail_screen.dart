@@ -48,6 +48,21 @@ class _DetailScreenState extends State<DetailScreen>
   final Map<String, int> _subtitleTrackIndexCache = {};
   String? currentKey;
   final Map<String, CommentData?> _commentCache = {};
+  // 同一 aid 的并发去重：FutureBuilder 每次 rebuild 都会重新调用
+  // getCommentData，若只缓存结果，首包返回前的多次 rebuild 会发出
+  // 完全相同的评论请求（真机日志同一秒内 4~5 次），既浪费又易触发风控。
+  final Map<String, Future<CommentData?>> _commentInFlight = {};
+
+  Future<CommentData?> _fetchCommentCount(String aid) async {
+    try {
+      final bs = await BilibiliService.instance;
+      final data = await bs.getComment(aid, null);
+      _commentCache[aid] = data;
+      return data;
+    } finally {
+      _commentInFlight.remove(aid);
+    }
+  }
 
   AudioService? _audioService;
   bool _isAudioServiceLoading = true;
@@ -1282,17 +1297,16 @@ class _DetailScreenState extends State<DetailScreen>
         final src = snapshot.data?.currentSource;
         final aid = src?.tag.extras['aid']?.toString();
 
-        Future<CommentData?> getCommentData(String aid) async {
-          // Check cache first
+        Future<CommentData?> getCommentData(String aid) {
           if (_commentCache.containsKey(aid)) {
-            return _commentCache[aid];
+            return Future.value(_commentCache[aid]);
           }
-
-          // If not in cache, fetch and cache it
-          final bs = await BilibiliService.instance;
-          final data = await bs.getComment(aid, null);
-          _commentCache[aid] = data;
-          return data;
+          // 复用进行中的请求，避免同一 aid 在首包返回前被重复拉取。
+          final inflight = _commentInFlight[aid];
+          if (inflight != null) return inflight;
+          final future = _fetchCommentCount(aid);
+          _commentInFlight[aid] = future;
+          return future;
         }
 
         return InkWell(
@@ -1948,6 +1962,7 @@ class _DetailScreenState extends State<DetailScreen>
     _dismissAnimController?.dispose();
     _sequenceStateSubscription?.cancel();
     _commentCache.clear();
+    _commentInFlight.clear();
     _subtitleScrollController.dispose();
     super.dispose();
   }

@@ -580,6 +580,9 @@ class BilibiliAPI {
   }
 
   Future<CommentData?> getComment(String aid, String? offset) async {
+    // 当前播放项元数据未就绪时 aid/cid 可能为 0，B站会返回 -400 invalid oid。
+    // 直接跳过，避免无意义请求反复刷日志。
+    if (aid.isEmpty || aid == '0') return null;
     return _callAPI(apiCommentUrl,
         queryParameters: await crypto
             .encodeParams({'oid': aid, 'type': 1, 'pagination_str': offset}),
@@ -881,6 +884,8 @@ class BilibiliAPI {
   }
 
   Future<bool?> isFavorited(int aid) async {
+    // aid=0 是元数据未就绪的占位值；查询必然无意义，直接返回 null。
+    if (aid <= 0) return null;
     return _callAPI(apiIsFavoritedUrl,
         queryParameters: {'aid': aid}, callback: (data) => data['favoured']);
   }

@@ -175,6 +175,11 @@ class AudioService {
   int _watchdogStallTicks = 0;
   Duration _watchdogLastPosition = Duration.zero;
   AudioSource? _watchdogLastSource;
+  // loading 卡死单独计数：正常流源建连+响应头+首包应在 20s 内完成，
+  // 永久停在 loading 时普通停滞检测会被跳过，必须单独兜底。
+  int _watchdogLoadingTicks = 0;
+  AudioSource? _watchdogLoadingSource;
+  Duration _watchdogLoadingPosition = Duration.zero;
 
   // Source error / 卡死自动恢复：按 bvid:cid 限流，避免网络持续故障时无限重建音源。
   // 计数在窗口内累加，超过上限后放弃自动恢复，交还用户手动操作。
@@ -195,9 +200,14 @@ class AudioService {
       if (restored != null) {
         await x.playlist.addAll(restored.$1);
       }
+      // preload=false：恢复的播放列表可能含几十首真实 LazyAudioSource，
+      // preload=true 会让 just_audio 立即加载全部子源，启动时瞬间下载整个
+      // 队列（真机日志 47 秒内下载 10 首、缓存反复超限清理）。当前项由下方
+      // 恢复播放位置的 seek 触发加载，其余交给播放器按需预缓冲，保持
+      // 「当前+下一首」的预取规模。
       try {
         await x.player
-            .setAudioSource(x.playlist, preload: x.playlist.children.isNotEmpty)
+            .setAudioSource(x.playlist, preload: false)
             .timeout(const Duration(seconds: 5));
       } on UnimplementedError catch (e) {
         if (e.toString().contains('setAutomaticallyWaitsToMinimizeStalling')) {
@@ -206,8 +216,7 @@ class AudioService {
               '未实现，忽略并重试加载');
           try {
             await x.player
-                .setAudioSource(x.playlist,
-                    preload: x.playlist.children.isNotEmpty)
+                .setAudioSource(x.playlist, preload: false)
                 .timeout(const Duration(seconds: 5));
           } catch (e2) {
             _logger
@@ -552,31 +561,61 @@ class AudioService {
 
     // 播放停滞 watchdog：所有平台通用。
     // 原实现仅 iOS 且只检测「卡在 0 秒」，但 Android 的 Source error 卡在任意进度、
-    // 桌面端边下边播停滞同样会让播放器永久停在 ready 态。这里统一按「进度不前进」
-    // 判定，覆盖所有位置，并排除未加载/加载中/已结束阶段的正常停滞。
+    // 桌面端边下边播停滞同样会让播放器永久停在 ready/buffering 态。
+    // 这里统一按「进度不前进」判定，覆盖所有位置；idle/completed 属正常停滞，
+    // loading 则单独设超时兜底（见下方），避免永久卡在元数据加载阶段。
     Timer.periodic(const Duration(seconds: 5), (_) {
       if (_watchdogUnwedgedSources.isNotEmpty) {
         final seq = playlist.sequence;
         _watchdogUnwedgedSources
             .removeWhere((s) => !seq.any((e) => identical(e, s)));
       }
-      // idle/loading/completed 分别是未加载、元数据加载中、播放结束，
-      // 这些阶段的进度停滞属正常；ready/buffering 停滞才是真正的卡死。
-      // 保留 buffering 是为了不破坏 iOS 上「卡在 0 秒」的既有保护。
+      final state = player.processingState;
+      // idle/completed 分别是未加载、播放结束，这些阶段的进度停滞属正常。
       if (!player.playing ||
-          player.processingState == ProcessingState.idle ||
-          player.processingState == ProcessingState.loading ||
-          player.processingState == ProcessingState.completed) {
+          state == ProcessingState.idle ||
+          state == ProcessingState.completed) {
         _watchdogStallTicks = 0;
+        _watchdogLoadingTicks = 0;
+        _watchdogLoadingSource = null;
         return;
       }
       final source = player.sequenceState.currentSource;
       if (source is! LazyAudioSource ||
           (source.tag as MediaItem?)?.extras?['bvid'] == null) {
         _watchdogStallTicks = 0;
+        _watchdogLoadingTicks = 0;
+        _watchdogLoadingSource = null;
         return;
       }
       final position = player.position;
+
+      // loading 卡死：同一音源持续 loading 且进度不动超过 20s 即视为异常。
+      // 此前 loading 被当作「正常加载中」直接跳过，导致音源一直拿不到首包、
+      // position 恒为 0、所有控制失效却永不恢复（真机日志多次复现）。
+      if (state == ProcessingState.loading) {
+        if (!identical(source, _watchdogLoadingSource) ||
+            position.inSeconds != _watchdogLoadingPosition.inSeconds) {
+          _watchdogLoadingSource = source;
+          _watchdogLoadingPosition = position;
+          _watchdogLoadingTicks = 0;
+        } else {
+          _watchdogLoadingTicks++;
+        }
+        if (_watchdogLoadingTicks >= 4 &&
+            !_watchdogUnwedgedSources.contains(source)) {
+          _watchdogLoadingTicks = 0;
+          final idx = player.currentIndex;
+          _logger.warning('watchdog: stuck in loading for 20s at '
+              '${position.inSeconds}s, recovering source at index=$idx');
+          if (idx != null) {
+            _recoverCurrentSource(source, reason: 'watchdog loading stall');
+          }
+        }
+        return;
+      }
+      _watchdogLoadingTicks = 0;
+      _watchdogLoadingSource = null;
       if (!identical(source, _watchdogLastSource)) {
         // 刚切换到另一个音源：以新位置为基准重新计数，但不清除 unwedge 保护，
         // 否则 _replaceCurrentSource 刚插入的新音源会立刻被再次判定为卡死。
@@ -887,13 +926,16 @@ class AudioService {
         if (player.playing) player.pause();
       }
       unawaited(_resolveDummySource(source));
-    } else if (extras['bvid'] != null && extras['cid'] != null) {
+    } else if (extras['bvid'] != null) {
       if (isCurrentChanged) {
         _lastHandledCurrentSource = source;
-        unawaited(
-            DatabaseManager.updatePlayStats(extras['bvid'], extras['cid']));
-        _logger.info(
-            'update play stats for bvid: ${extras['bvid']} cid: ${extras['cid']}');
+        // dummy 解析出的源 cid=0（懒解析），用 0 更新统计匹配不到任何
+        // 数据库行，只是噪音。等真正拿到 cid 的源成为当前项时再统计。
+        final cid = extras['cid'];
+        if (cid is int && cid > 0) {
+          unawaited(DatabaseManager.updatePlayStats(extras['bvid'], cid));
+          _logger.info('update play stats for bvid: ${extras['bvid']} cid: $cid');
+        }
       }
     }
     if (isCurrentChanged) {

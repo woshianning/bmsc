@@ -9,8 +9,8 @@ BMSC 已有的相关基础设施：
 - **音频缓存文件可直接利用**：`LazyAudioSource`（lib/audio/lazy_audio_source.dart）播放时会把 B 站音频流（dash m4s / fMP4 AAC，moov 前置）缓存为本地文件，下载中为 `.part`。文件头部 ~1–2MB 即可被服务端 ffmpeg 解码，无需 App 本地解码。
 - **本地音乐有真实文件路径**：`LocalMusicService` 导入的文件保存在沙盒内。
 - **NetEase API 已接入**：`lib/api/netease/` 已实现 weapi/eapi 加解密（搜索、歌单、歌词），识曲结果可回链网易云。
-- **已有 Cloudflare Worker 后端**：`workers/feedback`（bmsc-api.u2x1.work）承载反馈与匿名统计，密钥用 `wrangler secret` 管理——天然适合做识别 API 的密钥托管/转发代理，避免在开源 App 内硬编码 key。
-- **隐私合规矩阵已有先例**：2.0.0 起匿名统计默认开、可关（设置 → 隐私）。识曲涉及音频片段上传第三方，需要同级的告知与开关。
+- **已有 Cloudflare Worker 后端**：`workers/recognize`（bmsc-recognize.u2x1.work）承载听歌识曲，密钥用 `wrangler secret` 管理——天然适合做识别 API 的密钥托管/转发代理，避免在开源 App 内硬编码 key。
+- **隐私合规需同步设计**：识曲涉及音频片段上传第三方，必须在设置页提供明确告知与独立开关。
 - 目前无任何识曲相关代码。
 
 两个使用场景：

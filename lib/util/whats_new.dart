@@ -1,4 +1,3 @@
-import 'package:bmsc/screen/feedback_screen.dart';
 import 'package:bmsc/screen/local_music_screen.dart';
 import 'package:bmsc/service/shared_preferences_service.dart';
 import 'package:bmsc/service/update_service.dart';
@@ -192,12 +191,6 @@ const List<_Spotlight> _spotlights = [
     routeBuilder: _localMusicRoute,
   ),
   _Spotlight(
-    icon: Icons.feedback_outlined,
-    title: '应用内问题反馈',
-    description: '在关于页可直接提交问题反馈，内容会同步到 GitHub Issues',
-    routeBuilder: _feedbackRoute,
-  ),
-  _Spotlight(
     icon: Icons.grid_view_outlined,
     title: '收藏夹网格视图',
     description: '收藏夹详情页可在曲目列表与封面网格间切换',
@@ -205,4 +198,3 @@ const List<_Spotlight> _spotlights = [
 ];
 
 Widget _localMusicRoute(BuildContext _) => const LocalMusicScreen();
-Widget _feedbackRoute(BuildContext _) => const FeedbackScreen();

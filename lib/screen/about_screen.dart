@@ -5,7 +5,6 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../service/update_service.dart';
 import 'package:flutter/services.dart';
-import 'package:bmsc/screen/feedback_screen.dart';
 import 'package:bmsc/screen/log_screen.dart';
 
 class AboutScreen extends StatefulWidget {
@@ -185,17 +184,6 @@ class _AboutScreenState extends State<AboutScreen> {
                               onPressed: () => launchUrl(
                                 Uri.parse('https://github.com/u2x1/bmsc'),
                                 mode: LaunchMode.externalApplication,
-                              ),
-                            ),
-                            TextButton.icon(
-                              icon: const Icon(Icons.feedback_outlined),
-                              label: const Text('问题反馈'),
-                              onPressed: () => Navigator.push(
-                                context,
-                                MaterialPageRoute<void>(
-                                  builder: (context) =>
-                                      const FeedbackScreen(),
-                                ),
                               ),
                             ),
                             TextButton.icon(

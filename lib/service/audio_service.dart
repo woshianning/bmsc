@@ -155,6 +155,12 @@ class AudioService {
   StreamSubscription<AudioInterruptionEvent>? _interruptionEventSubscription;
   bool _playInterrupted = false;
   bool _hijacking = false;
+
+  /// 播放请求代号：每个「点歌」入口开始时自增。入口内的解析/查库可能
+  /// 耗时数秒（慢网络），期间用户又点了别的曲目时，先发后至的旧请求
+  /// 不得再改队列、跳转或开播——否则最终播放的是先点的那首（#8）。
+  int _playGeneration = 0;
+  bool _isStalePlay(int gen) => gen != _playGeneration;
   double? _volumeBeforeDuck;
   double? _userVolumeBeforeFade;
 
@@ -202,12 +208,27 @@ class AudioService {
       }
       // preload=false：恢复的播放列表可能含几十首真实 LazyAudioSource，
       // preload=true 会让 just_audio 立即加载全部子源，启动时瞬间下载整个
-      // 队列（真机日志 47 秒内下载 10 首、缓存反复超限清理）。当前项由下方
-      // 恢复播放位置的 seek 触发加载，其余交给播放器按需预缓冲，保持
-      // 「当前+下一首」的预取规模。
+      // 队列（真机日志 47 秒内下载 10 首、缓存反复超限清理）。其余交给播放器
+      // 按需预缓冲，保持「当前+下一首」的预取规模。
+      //
+      // 曲目与进度随 setAudioSource 一并交给原生端加载（#3）：原先先加载
+      // 第 0 首、再 seek 到保存的曲目（2 秒超时）、再等就绪后 seek 进度——
+      // just_audio 0.10.6 的 seek() 会先 resetInitialSeekValues()，慢网络下
+      // 首个 seek 超时即整段跳过，进度丢失从 0 开始（日志 seek index failed,
+      // skip restore），且白白下载第 0 首。initialIndex/initialPosition 属于
+      // 加载请求本身，超时放行后仍在首次激活时生效。
+      final position = await SharedPreferencesService.getPlayPosition();
+      final restoreIndex = restored != null && restored.$2 < x.playlist.length
+          ? restored.$2
+          : null;
       try {
         await x.player
-            .setAudioSource(x.playlist, preload: false)
+            .setAudioSource(x.playlist,
+                preload: false,
+                initialIndex: restoreIndex,
+                initialPosition: restoreIndex != null && position > 0
+                    ? Duration(seconds: position)
+                    : null)
             .timeout(const Duration(seconds: 5));
       } on UnimplementedError catch (e) {
         if (e.toString().contains('setAutomaticallyWaitsToMinimizeStalling')) {
@@ -216,7 +237,12 @@ class AudioService {
               '未实现，忽略并重试加载');
           try {
             await x.player
-                .setAudioSource(x.playlist, preload: false)
+                .setAudioSource(x.playlist,
+                    preload: false,
+                    initialIndex: restoreIndex,
+                    initialPosition: restoreIndex != null && position > 0
+                        ? Duration(seconds: position)
+                        : null)
                 .timeout(const Duration(seconds: 5));
           } catch (e2) {
             _logger
@@ -228,33 +254,6 @@ class AudioService {
       } catch (e) {
         _logger
             .warning('AudioService._init: setAudioSource failed/timeout: $e');
-      }
-
-      final position = await SharedPreferencesService.getPlayPosition();
-      if (restored != null && restored.$2 < x.playlist.length) {
-        try {
-          await x.player
-              .seek(null, index: restored.$2)
-              .timeout(const Duration(seconds: 2));
-        } catch (e) {
-          _logger
-              .warning('AudioService._init: seek index failed, skip restore');
-        }
-        try {
-          await x.player.processingStateStream
-              .firstWhere((s) => s == ProcessingState.ready)
-              .timeout(Duration(seconds: Platform.isIOS ? 1 : 3),
-                  onTimeout: () => ProcessingState.ready);
-        } catch (e) {
-          _logger.warning('AudioService._init: wait ready failed');
-        }
-        try {
-          await x.player
-              .seek(Duration(seconds: position))
-              .timeout(const Duration(seconds: 2));
-        } catch (e) {
-          _logger.warning('AudioService._init: seek position failed');
-        }
       }
       await x.restorePlayMode();
 
@@ -551,11 +550,30 @@ class AudioService {
       await prefs.setInt('currentIndex', index);
     });
 
+    // 暂停状态下拖动进度：定时保存不运行，不落盘的话进程被回收后
+    // 恢复到拖动前的位置（#22 后台被回收恢复问题）。
+    player.positionDiscontinuityStream.listen((d) {
+      if (d.reason != PositionDiscontinuityReason.seek ||
+          player.playing ||
+          player.sequence.isEmpty) {
+        return;
+      }
+      unawaited(
+          SharedPreferencesService.setPlayPosition(d.event.updatePosition.inSeconds));
+    });
+
     player.playerStateStream.listen((state) async {
       if (state.playing) {
         _startPlayPositionSaving();
       } else {
         _stopPlayPositionSaving();
+        // 暂停时也落盘：定时保存只在播放中每 5 秒一次，暂停后（前台服务
+        // 随之退出，进程易被回收）重开会回退到最多 5 秒前。
+        if (state.processingState != ProcessingState.idle &&
+            player.sequence.isNotEmpty) {
+          unawaited(
+              SharedPreferencesService.setPlayPosition(player.position.inSeconds));
+        }
       }
     });
 
@@ -939,6 +957,13 @@ class AudioService {
       }
     }
     if (isCurrentChanged) {
+      // 自然切歌时同步落盘序号与进度：下一首通常已被预解析为真实源，
+      // 自然切歌不经过 doAndSavePlaylist，进程在后台被杀后会恢复成
+      // 「上一首 + 新曲目的进度」。当前序号 currentIndexStream 也会存，
+      // 这里补进度覆盖 resync 触发的切歌路径。
+      unawaited(SharedPreferencesService.setCurrentIndex(index));
+      unawaited(
+          SharedPreferencesService.setPlayPosition(player.position.inSeconds));
       _historyUpdateCnt = 0;
       // 预解析只由真实切歌驱动：每次只解析「播放序下一首」一首。
       // 绝不在解析完成回调里链式预解析——那会在数秒内把整个队列全部解析，
@@ -1118,6 +1143,7 @@ class AudioService {
 
   Future<void> playByBvid(String bvid, {int? preferCid}) async {
     _logger.info('Playing by BVID: $bvid (preferCid: $preferCid)');
+    final gen = ++_playGeneration;
     // 不在这里预先 pause：一旦后续加载/等锁失败并提前 return，播放器会被
     // 永久留在暂停态（用户看到「点歌后停住、不跳转」）。seek 到目标音源后
     // 末尾的 play() 足以开始播放，无需预先暂停。
@@ -1136,11 +1162,12 @@ class AudioService {
     for (var cid in excludedCids) {
       srcs.removeWhere((src) => src.tag.extras?['cid'] == cid);
     }
+    if (_isStalePlay(gen)) return;
 
     final idx = await _addUniqueSourcesToPlaylist(srcs,
         insertIndex: (player.currentIndex ?? playlist.length - 1) + 1);
     if (idx != null) {
-      if (!await _waitMutationFree()) return;
+      if (!await _waitMutationFree() || _isStalePlay(gen)) return;
       _hijacking = true;
       try {
         int target = idx;
@@ -1155,39 +1182,88 @@ class AudioService {
             _logger.info('Located to part cid=$preferCid at index $i');
           }
         }
-        await _seekInCriticalSection(Duration.zero, index: target);
+        await _seekToIndex(target);
       } finally {
         _hijacking = false;
       }
+      if (_isStalePlay(gen)) return;
     }
     await player.play();
   }
 
+  /// 定位到队列第 [index] 项（播放入口专用，#7 冷启动首播索引）。
+  ///
+  /// just_audio 0.10.6 缺陷：_init 对空队列以 preload:false 挂载时播放器
+  /// 本就未激活，_setPlatformActive(false) 直接返回，残留的
+  /// _PluginLoadRequest 永不清除；idle 期间 seek 只把它的 initialIndex
+  /// 置 null，而首次激活取 `request?.initialSeekValues ?? currentIndex`
+  /// ——getter 恒返回非空 record，回退不生效，从索引 0 开始加载。表现为
+  /// 全新安装/启动时队列为空，首次点歌「点第 N 首播第 1 首」。
+  /// idle 态改为带 initialIndex 重新挂载并加载，此后即为正常激活态。
+  ///
+  /// 注意：本地恢复的播放列表是真实 LazyAudioSource（非上游的 dummy 静音源），
+  /// 这里显式 preload:false，避免重新挂载时把整个队列全部下载。
+  Future<void> _seekToIndex(int index,
+      {Duration position = Duration.zero}) async {
+    if (player.processingState != ProcessingState.idle) {
+      await _seekInCriticalSection(position, index: index);
+      return;
+    }
+    try {
+      await player
+          .setAudioSource(playlist,
+              preload: false, initialIndex: index, initialPosition: position)
+          .timeout(const Duration(seconds: 5));
+    } catch (e) {
+      // 超时则底层加载继续，激活仍按 initialIndex 进行
+      _logger.warning('_seekToIndex: setAudioSource failed/timeout: $e');
+    }
+  }
+
   Future<void> playByBvids(List<String> bvids, {int index = 0}) async {
     if (bvids.isEmpty) return;
+    final gen = ++_playGeneration;
+
+    // getMetas 会跳过缺元数据的 bvid，srcs 可能短于 bvids 且其后条目
+    // 整体前移：按 bvid 而非下标定位点击曲目（原实现直接用下标，越界
+    // 钳制到 0），避免收藏夹首次同步中点击播放错位（#10）。
+    final targetBvid =
+        index >= 0 && index < bvids.length ? bvids[index] : null;
+    var metas = await DatabaseManager.getMetas(bvids);
+    if (targetBvid != null && !metas.any((m) => m.bvid == targetBvid)) {
+      // 点击曲目本身缺元数据：补拉后重查（getVidDetail 会落库）。
+      await (await BilibiliService.instance).getVidDetail(bvid: targetBvid);
+      metas = await DatabaseManager.getMetas(bvids);
+    }
+    if (metas.isEmpty) return;
 
     // 同样不在开头 pause，避免等锁失败时把播放器留在暂停态。
-    if (!await _waitMutationFree()) return;
+    if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
 
     var targetIndex = 0;
     try {
-      final metas = await DatabaseManager.getMetas(bvids);
       final srcs = <IndexedAudioSource>[];
+      // 按 bvid 定位点击曲目：metas 跳过缺元数据项时会整体前移，用原始
+      // 下标 i==index 会点 A 播 B（收藏夹首次同步中尤其明显，#10）。
+      final targetMetaIdx = targetBvid == null
+          ? 0
+          : metas.indexWhere((m) => m.bvid == targetBvid);
+      final effectiveIdx = targetMetaIdx < 0 ? 0 : targetMetaIdx;
       // 静音占位源：只给未被选中、且无本地缓存的远项使用。它们不触发任何
       // 网络请求，播放滚动到时再解析为真实音源（见 _onTrackIndexChanged）。
       // 这样一次点 18 首只有「当前 + 下一首」两路下载，而不是 18 路并发。
       final dummyUri = await resolveSilentAudioUri();
 
       for (var i = 0; i < metas.length; i++) {
-        if (i == index) targetIndex = srcs.length;
+        if (i == effectiveIdx) targetIndex = srcs.length;
         final meta = metas[i];
 
         final cachedSrcs = await DatabaseManager.getLocalAudioList(meta.bvid);
         if (cachedSrcs != null && cachedSrcs.isNotEmpty) {
           // 已缓存的本地源读取不产生下载，可全部直接加入。
           srcs.addAll(cachedSrcs);
-        } else if (i == index || i == index + 1) {
+        } else if (i == effectiveIdx || i == effectiveIdx + 1) {
           // 当前项与下一首立即解析，保证点播即响、切歌无缝。
           srcs.add(LazyAudioSource(
             meta.bvid,
@@ -1230,31 +1306,34 @@ class AudioService {
         await playlist.addAll(srcs);
       });
 
-      await _seekInCriticalSection(Duration.zero, index: targetIndex);
+      await _seekToIndex(targetIndex);
     } finally {
       _hijacking = false;
     }
+    if (_isStalePlay(gen)) return;
 
     await player.play();
   }
 
   Future<void> playLocalAudio(String bvid, int cid) async {
+    final gen = ++_playGeneration;
     final cachedSource = await DatabaseManager.getLocalAudio(bvid, cid);
-    if (cachedSource == null) {
+    if (cachedSource == null || _isStalePlay(gen)) {
       return;
     }
     final idx = await _addUniqueSourcesToPlaylist([cachedSource],
         insertIndex: (player.currentIndex ?? playlist.length - 1) + 1);
 
     if (idx != null) {
-      if (!await _waitMutationFree()) return;
+      if (!await _waitMutationFree() || _isStalePlay(gen)) return;
       _hijacking = true;
       try {
-        await _seekInCriticalSection(Duration.zero, index: idx);
+        await _seekToIndex(idx);
       } finally {
         _hijacking = false;
       }
     }
+    if (_isStalePlay(gen)) return;
     await player.play();
   }
 
@@ -1276,7 +1355,8 @@ class AudioService {
     _logger.info(
         'Playing ${tracks.length} local tracks from index $index (shuffle=$shuffle)');
     final srcs = tracks.map(LocalMusicService.buildSource).toList();
-    if (!await _waitMutationFree()) return;
+    final gen = ++_playGeneration;
+    if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
     try {
       await doAndSavePlaylist(() async {
@@ -1284,14 +1364,14 @@ class AudioService {
         await playlist.addAll(srcs);
       });
       if (index >= srcs.length) index = 0;
-      await _seekInCriticalSection(Duration.zero, index: index);
+      await _seekToIndex(index);
       if (index < srcs.length &&
           !identical(player.sequenceState.currentSource, srcs[index])) {
         try {
           await player.processingStateStream
               .firstWhere((s) => s == ProcessingState.ready)
               .timeout(const Duration(seconds: 5));
-          await _seekInCriticalSection(Duration.zero, index: index);
+          await _seekToIndex(index);
         } catch (e) {
           _logger.warning('playLocalTracks retry seek failed: $e');
         }
@@ -1299,6 +1379,7 @@ class AudioService {
     } finally {
       _hijacking = false;
     }
+    if (_isStalePlay(gen)) return;
     if (shuffle) {
       await player.setLoopMode(LoopMode.all);
       await player.setShuffleModeEnabled(true);

@@ -708,11 +708,33 @@ class LazyAudioSource extends StreamAudioSource {
       }
 
       await (await _mimeFile).writeAsString(mimeType);
+
+      // 最后一块之后、改名之前到达的播放请求：不会再有数据块触发
+      // inProgressResponses 推送，若不在此响应就会永久挂起直到播放器
+      // 超时（#9）。文件已完整落盘并改名，直接按正式缓存文件响应。
+      if (_requests.isNotEmpty) {
+        final length = localFile.lengthSync();
+        for (final request in _requests.toList()) {
+          _requests.remove(request);
+          request.complete(StreamAudioResponse(
+            rangeRequestsSupported: true,
+            sourceLength: request.start != null ? length : null,
+            contentLength: (request.end ?? length) - (request.start ?? 0),
+            offset: request.start,
+            contentType: mimeType,
+            stream: localFile
+                .openRead(request.start ?? 0, request.end ?? length)
+                .asBroadcastStream(),
+          ));
+        }
+      }
+
       await subscription.cancel();
       httpClient.close();
       _downloading = false;
 
-      await DatabaseManager.saveCacheMetadata(bvid, cid, localFile);
+      await DatabaseManager.saveCacheMetadata(bvid, cid, localFile,
+          qualityId: qualityId);
 
       if (!_downloadCompleteCompleter.isCompleted) {
         _downloadCompleteCompleter.complete();

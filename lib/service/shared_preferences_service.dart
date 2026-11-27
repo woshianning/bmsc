@@ -544,6 +544,15 @@ class SharedPreferencesService {
     return prefs.getInt('play_position') ?? 0;
   }
 
+  /// 只更新当前曲目序号（不重写整个队列）：自然切歌时调用。
+  /// 序号原先只在队列变更（doAndSavePlaylist）时保存，而下一首通常已被
+  /// 预解析为真实源、自然切歌不经过队列变更——进程在后台被杀后会恢复成
+  /// 「上一首 + 新曲目的进度」。
+  static Future<void> setCurrentIndex(int index) async {
+    final prefs = await SharedPreferencesService.instance;
+    await prefs.setInt('currentIndex', index);
+  }
+
   static Future<void> setPlayPosition(int position) async {
     final prefs = await SharedPreferencesService.instance;
     await prefs.setInt('play_position', position);

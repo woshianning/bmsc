@@ -320,6 +320,52 @@ class LazyAudioSource extends StreamAudioSource {
     return 'audio/mpeg';
   }
 
+  /// 统一失败收尾：失败可能发生在 playurl 解析、连接层回退、CDN HTTP 状态、
+  /// 下载中途断流，或响应流 onError。旧实现在断流/onError/catchError 三处
+  /// 各写一遍清理且互不一致，容易遗漏导致 _downloading 滞留 true、inflight
+  /// 占位不释放、等待同曲下载的实例永久挂死。
+  /// 移植自上游 e67068b 的 failDownload，去掉了对新缓冲层(_DownloadTail)的依赖，
+  /// 保留本地现有的 ReplaySubject 缓冲与长度/cid 修复不动。
+  Future<void> _failDownload(Object error, StackTrace? stackTrace) async {
+    try {
+      await _sink?.flush();
+      await _sink?.close();
+    } catch (_) {}
+    _sink = null;
+    final client = _httpClient;
+    _httpClient = null;
+    // 关键：失败后清掉订阅与 client 引用，否则字段仍指向已结束的对象，
+    // 期间 cancelDownload / 状态判断会误读；下次 _fetch 会重新赋值。
+    _subscription = null;
+    try {
+      client?.close();
+    } catch (_) {}
+    try {
+      final part = await _partialCacheFile;
+      if (part.existsSync()) await part.delete();
+    } catch (_) {}
+    // 允许后续 fresh source 重启下载，并结束所有等待者，避免挂死。
+    _response = null;
+    for (final req in _requests) {
+      req.fail(error, stackTrace);
+    }
+    _requests.clear();
+    for (final res in _inProgressResponses) {
+      if (!res.controller.isClosed) {
+        res.controller.addError(error, stackTrace);
+        res.controller.close();
+      }
+    }
+    _inProgressResponses.clear();
+    _downloading = false;
+    if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
+      _inflightDownloads.remove(_downloadKey);
+    }
+    if (!_downloadCompleteCompleter.isCompleted) {
+      _downloadCompleteCompleter.completeError(error, stackTrace);
+    }
+  }
+
   Future<HttpClientResponse> _fetch() async {
     final sw = Stopwatch()..start();
     _logger.info('[$bvid:$cid] fetch: start');
@@ -620,31 +666,7 @@ class LazyAudioSource extends StreamAudioSource {
         final error = StateError(
             'truncated download: $_progress bytes received, expected $sourceLength');
         _logger.severe('[$bvid:$cid] $error');
-        try {
-          await _sink?.flush();
-          await _sink?.close();
-        } catch (_) {}
-        _sink = null;
-        try {
-          (await _partialCacheFile).deleteSync();
-        } catch (_) {}
-        httpClient.close();
-        _response = null;
-        for (final req in _requests) {
-          req.fail(error);
-        }
-        _requests.clear();
-        for (final res in inProgressResponses) {
-          res.controller.addError(error);
-          res.controller.close();
-        }
-        _downloading = false;
-        if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
-          _inflightDownloads.remove(_downloadKey);
-        }
-        if (!_downloadCompleteCompleter.isCompleted) {
-          _downloadCompleteCompleter.completeError(error);
-        }
+        await _failDownload(error, StackTrace.current);
         return;
       }
       _logger.info('[$bvid:$cid] fetch: download complete (${sw.elapsed})');
@@ -692,18 +714,14 @@ class LazyAudioSource extends StreamAudioSource {
       }
 
       if (!localFile.existsSync()) {
+        // 下载已结束但产物丢失（.part 被并发清理/改名竞态）。走统一收尾，
+        // 除复位状态外还会 fail 残留 _requests、给 inProgressResponses 加错误
+        // 并关闭——否则跟随读取的流与等待请求会永久挂起（上游 #9 的
+        // tail.fail 场景；本地无 _DownloadTail，改用 _failDownload 等价覆盖）。
         _logger.severe('[$bvid:$cid] download artifact missing after done');
-        _response = null;
-        _downloading = false;
-        if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
-          _inflightDownloads.remove(_downloadKey);
-        }
-        if (!_downloadCompleteCompleter.isCompleted) {
-          _downloadCompleteCompleter
-              .completeError(StateError('download artifact missing'));
-        }
         await subscription.cancel();
-        httpClient.close();
+        await _failDownload(
+            StateError('download artifact missing'), StackTrace.current);
         return;
       }
 
@@ -746,32 +764,7 @@ class LazyAudioSource extends StreamAudioSource {
       await Future.delayed(const Duration(milliseconds: 100));
       DatabaseManager.cleanupCache(ignoreFile: localFile);
     }, onError: (Object e, StackTrace stackTrace) async {
-      try {
-        await _sink?.flush();
-        await _sink?.close();
-      } catch (_) {}
-      _sink = null;
-
-      try {
-        (await _partialCacheFile).deleteSync();
-      } catch (_) {}
-      httpClient.close();
-      _response = null;
-      for (final req in _requests) {
-        req.fail(e, stackTrace);
-      }
-      _requests.clear();
-      for (final res in inProgressResponses) {
-        res.controller.addError(e, stackTrace);
-        res.controller.close();
-      }
-      _downloading = false;
-      if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
-        _inflightDownloads.remove(_downloadKey);
-      }
-      if (!_downloadCompleteCompleter.isCompleted) {
-        _downloadCompleteCompleter.completeError(e, stackTrace);
-      }
+      await _failDownload(e, stackTrace);
     }, cancelOnError: true);
     return response;
   }
@@ -822,18 +815,12 @@ class LazyAudioSource extends StreamAudioSource {
       _inflightDownloads[_downloadKey] ??= downloadComplete;
       _response =
           _fetch().catchError((dynamic error, StackTrace? stackTrace) async {
-        _response = null;
-        for (final req in _requests) {
-          req.fail(error, stackTrace);
-        }
-        _downloading = false;
-        if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
-          _inflightDownloads.remove(_downloadKey);
-        }
-        if (!_downloadCompleteCompleter.isCompleted) {
-          _downloadCompleteCompleter.completeError(error, stackTrace);
-        }
-        return Future<HttpClientResponse>.error(error as Object, stackTrace);
+        // _fetch 在 listen 挂接前失败（playurl 解析失败、DNS/TLS、CDN 5xx）时
+        // 流内 onError 不会运行：必须在此走统一收尾，补齐删 .part、复位
+        // client/subscription 引用、fail in-progress 响应，否则 _downloading
+        // 滞留 true、inflight 占位永不完成，等待同曲下载的实例永久挂死。
+        await _failDownload(error as Object, stackTrace);
+        return Future<HttpClientResponse>.error(error, stackTrace);
       });
     }
     return byteRangeRequest.future.then((response) {

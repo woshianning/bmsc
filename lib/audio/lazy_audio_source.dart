@@ -33,6 +33,15 @@ class LazyAudioSource extends StreamAudioSource {
   /// 未解析（cid 非 0）时为 null，此时直接用构造参数 cid。
   int? _resolvedCid;
 
+  /// 与 [uri] 同次解析得到的其余候选地址（backup_url），主地址连接失败时
+  /// 依次回退。来自上游 u2x1/bmsc 的 CDN 回退修复。
+  List<Uri> _fallbackUris = const [];
+  /// 建连超时：PCDN 节点失联时 TCP 可能长时间无响应，HttpClient 默认
+  /// 不超时，表现为一直加载、点了没反应。
+  static const connectTimeout = Duration(seconds: 8);
+  /// 建连后等待响应头的超时
+  static const responseHeaderTimeout = Duration(seconds: 12);
+
   static bool liveStreamExperimentEnabled = false;
   static int liveStreamMaxBytes = 32 * 1024 * 1024;
   static int advertisedLengthCapBytes = 4 * 1024 * 1024;
@@ -109,8 +118,50 @@ class LazyAudioSource extends StreamAudioSource {
         throw Exception('无法解析音频地址：B 站接口未返回可播放流（可能触发风控，请稍后重试）');
       }
       qualityId = first.id;
-      return Uri.parse(first.baseUrl);
+      // 主地址 + backup_url 一起按 CDN 类型排序（PCDN 排后），首个作为
+      // 主地址，其余缓存为连接层失败时的回退候选。保留本地上面的
+      // _resolvedCid 懒加载 cid 解析逻辑不变。
+      final ordered = orderCdnCandidates(
+          [first.baseUrl, ...first.backupUrl].where((u) => u.isNotEmpty));
+      _fallbackUris = ordered.skip(1).toList();
+      return ordered.first;
     });
+  }
+
+  /// PCDN（用户侧节点，如 xy*.mcdn.bilivideo.cn:8082、*.szbdyd.com）常
+  /// 连不上或建连后直接断开，排到 upos 等正规 CDN 之后；同类保持原顺序。
+  static List<Uri> orderCdnCandidates(Iterable<String> urls) {
+    final uris = <Uri>[];
+    for (final u in urls) {
+      final uri = Uri.tryParse(u);
+      if (uri != null && uri.host.isNotEmpty && !uris.contains(uri)) {
+        uris.add(uri);
+      }
+    }
+    bool isPcdn(Uri u) =>
+        u.host.contains('.mcdn.bilivideo.') || u.host.endsWith('.szbdyd.com');
+    return [...uris.where((u) => !isPcdn(u)), ...uris.where(isPcdn)];
+  }
+
+  /// 依次尝试候选地址直到拿到响应头；只回退连接层失败（拒绝、重置、
+  /// 超时、TLS），HTTP 状态码交给调用方处理。
+  Future<(Uri, HttpClientResponse)> _openFirstReachable(HttpClient client,
+      List<Uri> candidates, Map<String, String>? headers) async {
+    Object? lastError;
+    StackTrace? lastStack;
+    for (final candidate in candidates) {
+      try {
+        final request = await _getUrl(client, candidate, headers: headers);
+        final response = await request.close().timeout(responseHeaderTimeout);
+        return (candidate, response);
+      } on Object catch (e, st) {
+        if (e is! IOException && e is! TimeoutException) rethrow;
+        _logger.warning('[$bvid:$cid] fetch: ${candidate.host} failed: $e');
+        lastError = e;
+        lastStack = st;
+      }
+    }
+    Error.throwWithStackTrace(lastError!, lastStack!);
   }
 
   Future<void> _init() async {
@@ -283,9 +334,19 @@ class LazyAudioSource extends StreamAudioSource {
     _logger.info('[$bvid:$cid] fetch: playurl resolved (${sw.elapsed})');
     final headers = (await BilibiliService.instance).headers;
 
-    final httpClient = _httpClient = HttpClient();
-    var httpRequest = await _getUrl(httpClient, uri, headers: headers);
-    var response = await httpRequest.close();
+    final httpClient = _httpClient = HttpClient()
+      ..connectionTimeout = connectTimeout;
+    late HttpClientRequest httpRequest;
+    HttpClientResponse response;
+    try {
+      // 连接层失败（拒绝/重置/超时/TLS）时依次回退 backup_url；
+      // HTTP 状态码（403/404）交给下方本地既有的重试逻辑处理。
+      (uri, response) = await _openFirstReachable(
+          httpClient, [uri, ..._fallbackUris], headers);
+    } catch (_) {
+      httpClient.close(force: true);
+      rethrow;
+    }
     _logger.info(
         '[$bvid:$cid] fetch: CDN response ${response.statusCode} (${sw.elapsed})');
 
@@ -526,7 +587,7 @@ class LazyAudioSource extends StreamAudioSource {
         _requests.remove(request);
         final start = request.start!;
         final end = request.end ?? sourceLength;
-        final httpClient = HttpClient();
+        final httpClient = HttpClient()..connectionTimeout = connectTimeout;
 
         final rangeRequest = _HttpRangeRequest(start, end);
         _getUrl(httpClient, uri, headers: {
@@ -553,6 +614,39 @@ class LazyAudioSource extends StreamAudioSource {
         });
       }
     }, onDone: () async {
+      // 某些 CDN 会以正常 EOF 结束一个短于 Content-Length 的响应。
+      // 这种 .part 绝不能提升为正式缓存，否则后续播放只会反复读到坏文件。
+      if (sourceLength != null && _progress < sourceLength) {
+        final error = StateError(
+            'truncated download: $_progress bytes received, expected $sourceLength');
+        _logger.severe('[$bvid:$cid] $error');
+        try {
+          await _sink?.flush();
+          await _sink?.close();
+        } catch (_) {}
+        _sink = null;
+        try {
+          (await _partialCacheFile).deleteSync();
+        } catch (_) {}
+        httpClient.close();
+        _response = null;
+        for (final req in _requests) {
+          req.fail(error);
+        }
+        _requests.clear();
+        for (final res in inProgressResponses) {
+          res.controller.addError(error);
+          res.controller.close();
+        }
+        _downloading = false;
+        if (identical(_inflightDownloads[_downloadKey], downloadComplete)) {
+          _inflightDownloads.remove(_downloadKey);
+        }
+        if (!_downloadCompleteCompleter.isCompleted) {
+          _downloadCompleteCompleter.completeError(error);
+        }
+        return;
+      }
       _logger.info('[$bvid:$cid] fetch: download complete (${sw.elapsed})');
 
       try {

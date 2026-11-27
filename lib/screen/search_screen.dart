@@ -384,6 +384,18 @@ class _SearchScreenState extends State<SearchScreen> {
   void onSearching(String? value, {bool fromClipboard = false}) async {
     _searchToken++;
     if (fromClipboard == true && _clipboardUrl != null) {
+      // UP 主 season 合集链接（space.bilibili.com/<mid>/lists/<id>?type=season）
+      final seasonLink = await getSeasonLinkFromUrl(_clipboardUrl!);
+      if (!mounted) return;
+      if (seasonLink != null) {
+        _focusNode.unfocus();
+        Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (context) => UserDetailScreen(
+                    mid: seasonLink.mid, seasonId: seasonLink.seasonId)));
+        return;
+      }
       final vidDetail = await getVidDetailFromUrl(_clipboardUrl!);
       if (vidDetail != null) {
         setState(() {

@@ -1,4 +1,8 @@
-flutter/ephemeral/
+# Flutter 生成的临时文件不入库；但 cpp_client_wrapper 的 C++ 源文件需要
+# 保留：干净检出/CI 上若缺失会导致 MSBuild C1083（找不到 core_implementations.cc
+# 等），而运行 flutter create 修复又会升级 pubspec 依赖。故单独取消忽略。
+flutter/ephemeral/*
+!flutter/ephemeral/cpp_client_wrapper/
 
 # Visual Studio user-specific files.
 *.suo

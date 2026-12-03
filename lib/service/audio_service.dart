@@ -156,6 +156,13 @@ class AudioService {
   bool _playInterrupted = false;
   bool _hijacking = false;
 
+  /// 启动恢复期间抑制一切「进度落盘」。just_audio 的 currentIndexStream /
+  /// playerStateStream 都是 BehaviorSubject，hookEvents 注册监听时会立即重放
+  /// 当前值；此刻 preload:false 下 player.position 还是 0，若照常落盘就会把
+  /// 刚从 SharedPreferences 读出的恢复进度覆盖成 0（下次启动从 0 开始）。
+  /// _init() 完成恢复与监听注册后置 false。
+  bool _restoringPlaybackState = true;
+
   /// 播放请求代号：每个「点歌」入口开始时自增。入口内的解析/查库可能
   /// 耗时数秒（慢网络），期间用户又点了别的曲目时，先发后至的旧请求
   /// 不得再改队列、跳转或开播——否则最终播放的是先点的那首（#8）。
@@ -279,6 +286,9 @@ class AudioService {
     } catch (e) {
       _logger.severe('AudioService._init: session setup failed', e);
     }
+    // 恢复 + 监听注册完成。BehaviorSubject 重放已在 hookEvents 内同步发生，
+    // 此刻起切歌/暂停回调的落盘才是真实状态变化，可以正常写入。
+    x._restoringPlaybackState = false;
     DatabaseManager.cacheFileGuard = () async {
       final source = x.player.sequenceState.currentSource;
       if (source is LazyAudioSource && source.isLocal) {
@@ -538,16 +548,17 @@ class AudioService {
       }
     });
 
-    player.currentIndexStream.listen((index) async {
+    player.currentIndexStream.listen((index) {
       if (index == null) return;
       if (_hijacking) {
         _needsTrackResync = true;
         _scheduleTrackResync();
         return;
       }
+      // 落盘统一交给 _onTrackIndexChanged 的 setPlaybackState 原子写。
+      // 原先这里再单独写一次 currentIndex，与 _onTrackIndexChanged 的两处
+      // 写交错，是「序号/进度错配」的第三个竞态来源。
       _onTrackIndexChanged(index);
-      final prefs = await SharedPreferencesService.instance;
-      await prefs.setInt('currentIndex', index);
     });
 
     // 暂停状态下拖动进度：定时保存不运行，不落盘的话进程被回收后
@@ -558,6 +569,7 @@ class AudioService {
           player.sequence.isEmpty) {
         return;
       }
+      if (_restoringPlaybackState) return;
       unawaited(
           SharedPreferencesService.setPlayPosition(d.event.updatePosition.inSeconds));
     });
@@ -569,7 +581,10 @@ class AudioService {
         _stopPlayPositionSaving();
         // 暂停时也落盘：定时保存只在播放中每 5 秒一次，暂停后（前台服务
         // 随之退出，进程易被回收）重开会回退到最多 5 秒前。
-        if (state.processingState != ProcessingState.idle &&
+        // 恢复期跳过：恢复后播放器处于暂停态，重放的 state 会写 0 覆盖
+        // 刚读出的 initialPosition。
+        if (!_restoringPlaybackState &&
+            state.processingState != ProcessingState.idle &&
             player.sequence.isNotEmpty) {
           unawaited(
               SharedPreferencesService.setPlayPosition(player.position.inSeconds));
@@ -681,8 +696,12 @@ class AudioService {
       if (index == null) return;
       _logger.info('track resync after playlist mutation: index=$index');
       _onTrackIndexChanged(index);
-      unawaited(SharedPreferencesService.instance
-          .then((prefs) => prefs.setInt('currentIndex', index)));
+      // resync 是同一首歌的源被替换（如换源恢复），并非切歌，进度应保留。
+      // 用原子写同步序号与当前进度，避免只写序号留下错配。
+      if (!_restoringPlaybackState) {
+        unawaited(SharedPreferencesService.setPlaybackState(
+            index, player.position.inSeconds));
+      }
     });
   }
 
@@ -959,11 +978,18 @@ class AudioService {
     if (isCurrentChanged) {
       // 自然切歌时同步落盘序号与进度：下一首通常已被预解析为真实源，
       // 自然切歌不经过 doAndSavePlaylist，进程在后台被杀后会恢复成
-      // 「上一首 + 新曲目的进度」。当前序号 currentIndexStream 也会存，
-      // 这里补进度覆盖 resync 触发的切歌路径。
-      unawaited(SharedPreferencesService.setCurrentIndex(index));
-      unawaited(
-          SharedPreferencesService.setPlayPosition(player.position.inSeconds));
+      // 「上一首 + 新曲目的进度」。
+      //
+      // 序号与进度必须一次原子写：原先分两处 unawaited 写，再加
+      // currentIndexStream 监听里第三次写序号，三者交错会留下
+      // 「新曲序号 + 上一首进度」或「旧序号 + 新进度」的错配。
+      // 切歌瞬间 player.position 很可能是上一首结尾（或新曲尚未就绪的 0），
+      // 不能当新曲进度落盘——统一写 0，新曲从头；真实进度由定时保存、
+      // 暂停落盘与 seek discontinuity 回调维护。
+      // 启动恢复期跳过：BehaviorSubject 重放触发的首次回调会覆盖 initialPosition。
+      if (!_restoringPlaybackState) {
+        unawaited(SharedPreferencesService.setPlaybackState(index, 0));
+      }
       _historyUpdateCnt = 0;
       // 预解析只由真实切歌驱动：每次只解析「播放序下一首」一首。
       // 绝不在解析完成回调里链式预解析——那会在数秒内把整个队列全部解析，

@@ -378,8 +378,10 @@ class SharedPreferencesService {
   }
 
   static Future<void> savePlaylist(
-      ConcatenatingAudioSource playlist, int currentIndex) async {
-    _savePlaylist(playlist, currentIndex, 'playlist', 'currentIndex');
+      ConcatenatingAudioSource playlist, int currentIndex) {
+    // 必须把内部写入链交回调用方 await：原先是 async 内 fire-and-forget，
+    // doAndSavePlaylist 以为落盘完成就返回，进程立刻退出时队列/序号会丢。
+    return _savePlaylist(playlist, currentIndex, 'playlist', 'currentIndex');
   }
 
   static Future<(List<IndexedAudioSource>, int)?> getPlaylist() {
@@ -565,6 +567,9 @@ class SharedPreferencesService {
   /// 序号原先只在队列变更（doAndSavePlaylist）时保存，而下一首通常已被
   /// 预解析为真实源、自然切歌不经过队列变更——进程在后台被杀后会恢复成
   /// 「上一首 + 新曲目的进度」。
+  ///
+  /// 仅用于确实只需改序号且进度已单独落盘的场合；切歌请用 [setPlaybackState]
+  /// 一次写两键，避免两处异步写交错导致「新序号 + 旧进度」错配。
   static Future<void> setCurrentIndex(int index) async {
     final prefs = await SharedPreferencesService.instance;
     await prefs.setInt('currentIndex', index);
@@ -572,6 +577,20 @@ class SharedPreferencesService {
 
   static Future<void> setPlayPosition(int position) async {
     final prefs = await SharedPreferencesService.instance;
+    await prefs.setInt('play_position', position);
+  }
+
+  /// 原子写入「当前曲目序号 + 播放位置」，恢复时两者必然成对一致。
+  ///
+  /// 原先切歌时 setCurrentIndex 与 setPlayPosition 是两处独立 unawaited 写，
+  /// 再加 currentIndexStream 监听里第三次写序号，三次写入顺序不确定：
+  /// 进程在间隙被杀就会留下「新曲序号 + 上一首进度」，恢复后新曲从接近结尾
+  /// 处开始、立刻跳歌；反过来「旧序号 + 新进度」则会从头播错曲目。
+  /// 这里用同一个 prefs 实例顺序写两键，进程在任一时刻被杀，读回的都是
+  /// 同一批写入的序号与进度（不会出现跨批次的错配组合）。
+  static Future<void> setPlaybackState(int index, int position) async {
+    final prefs = await SharedPreferencesService.instance;
+    await prefs.setInt('currentIndex', index);
     await prefs.setInt('play_position', position);
   }
 

@@ -55,6 +55,8 @@ class _DetailScreenState extends State<DetailScreen>
   // bvid -> aid 兜底缓存：懒解析源/dummy 源/旧播放列表可能没有 aid，
   // 本地 meta 表在播放时已缓存，用它补出 aid 让评论/收藏可用。
   final Map<String, int> _aidCache = {};
+  // 点击歌手名补拉 mid 期间防重复请求
+  bool _artistNavInFlight = false;
 
   Future<int?> _resolveAid(String? aid, String? bvid) async {
     if (aid != null) {
@@ -626,6 +628,67 @@ class _DetailScreenState extends State<DetailScreen>
     );
   }
 
+  /// 当前曲目没有 mid（旧播放列表 / 不携带 UP 主信息的数据源 / dummy 源）
+  /// 时的兜底提示。此前点击歌手名直接 onTap=null 静默失败，界面却仍显示
+  /// 蓝色文字与箭头，用户完全不知道为什么没反应。
+  void _showArtistUnavailable() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('没有可用的 UP 主信息')),
+    );
+  }
+
+  void _pushArtistDetail(int mid) {
+    if (!mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute<Widget>(
+        builder: (BuildContext context) => Scaffold(
+          body: UserDetailScreen(mid: mid),
+          bottomNavigationBar: const PlayingCard(),
+        ),
+      ),
+    );
+  }
+
+  /// 点击封面下方歌手名：优先用 extras 里的 mid；缺失时按 bvid 补拉
+  /// 视频详情（B 站详情接口必带 owner.mid），拿到后跳转并回填 extras，
+  /// 避免每次点击都重新请求。整段失败也会给出 SnackBar 提示。
+  Future<void> _openArtist(IndexedAudioSource? src) async {
+    if (src == null || _artistNavInFlight) return;
+    final extras = src.tag.extras;
+    final raw = extras?['mid'];
+    if (raw is int && raw > 0) {
+      _pushArtistDetail(raw);
+      return;
+    }
+    final bvid = extras?['bvid'] as String?;
+    if (bvid == null || bvid.isEmpty) {
+      _showArtistUnavailable();
+      return;
+    }
+
+    setState(() => _artistNavInFlight = true);
+    try {
+      final detail = await (await BilibiliService.instance)
+          .getVidDetail(bvid: bvid);
+      final fetched = detail?.owner.mid ?? 0;
+      if (fetched > 0) {
+        try {
+          // extras 理论上可变；个别源可能给的是不可修改 Map，忽略即可
+          extras?['mid'] = fetched;
+        } catch (_) {}
+        _pushArtistDetail(fetched);
+      } else {
+        _showArtistUnavailable();
+      }
+    } catch (_) {
+      _showArtistUnavailable();
+    } finally {
+      if (mounted) setState(() => _artistNavInFlight = false);
+    }
+  }
+
   Widget _buildTitleAndArtist(BuildContext context, {bool compact = false}) {
     final src = _currentSequenceState?.currentSource;
 
@@ -655,19 +718,8 @@ class _DetailScreenState extends State<DetailScreen>
           ),
         ),
         InkWell(
-          // 本地音乐无对应 UP 主，禁用跳转
-          onTap: () => (src == null || (src.tag.extras['mid'] ?? 0) == 0)
-              ? null
-              : Navigator.push(context, MaterialPageRoute<Widget>(
-                  builder: (BuildContext context) {
-                    return Scaffold(
-                      body: UserDetailScreen(
-                        mid: src.tag.extras['mid'] ?? 0,
-                      ),
-                      bottomNavigationBar: const PlayingCard(),
-                    );
-                  },
-                )),
+          // mid 缺失时按 bvid 补拉 UP 主，而不是静默禁用点击
+          onTap: () => _openArtist(src),
           child: src?.tag.artist != null
               ? Row(
                   mainAxisAlignment: compact

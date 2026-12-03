@@ -122,6 +122,26 @@ class AudioQualityInfo {
   });
 }
 
+/// 计算启动恢复的曲目序号与进度（纯函数，便于单测覆盖边界）。
+///
+/// 序号越界/负数视为无恢复态（避免恢复到不存在的曲目）。进度 0 也保留为
+/// Duration.zero，使调用方 load() 时明确从该曲开头开始，而非回退到第 0 首。
+({int index, Duration position})? resolveRestoreState(
+  int? savedIndex,
+  int playlistLength,
+  int positionSeconds,
+) {
+  if (savedIndex == null || savedIndex < 0 || savedIndex >= playlistLength) {
+    return null;
+  }
+  return (
+    index: savedIndex,
+    position: positionSeconds > 0
+        ? Duration(seconds: positionSeconds)
+        : Duration.zero,
+  );
+}
+
 class AudioService {
   static final instance = _init();
 
@@ -158,10 +178,17 @@ class AudioService {
 
   /// 启动恢复期间抑制一切「进度落盘」。just_audio 的 currentIndexStream /
   /// playerStateStream 都是 BehaviorSubject，hookEvents 注册监听时会立即重放
-  /// 当前值；此刻 preload:false 下 player.position 还是 0，若照常落盘就会把
-  /// 刚从 SharedPreferences 读出的恢复进度覆盖成 0（下次启动从 0 开始）。
+  /// 当前值；此刻 load() 尚未把恢复进度反映到所有重放事件（且部分平台仍为 0），
+  /// 若照常落盘就会把刚从 SharedPreferences 读出的恢复进度覆盖掉。
   /// _init() 完成恢复与监听注册后置 false。
   bool _restoringPlaybackState = true;
+
+  /// 恢复曲目首次成为 current 时不要落盘进度 0。
+  /// load() 的 timeout 只放弃 Dart 侧等待，底层加载仍可能稍后完成并广播
+  /// currentIndex 事件；若此时 _restoringPlaybackState 已置 false，
+  /// 首次回调会把刚恢复的进度覆盖成 0（下次启动从开头播）。
+  int? _restoreIndex;
+  bool _restoreTrackSeen = false;
 
   /// 播放请求代号：每个「点歌」入口开始时自增。入口内的解析/查库可能
   /// 耗时数秒（慢网络），期间用户又点了别的曲目时，先发后至的旧请求
@@ -225,32 +252,26 @@ class AudioService {
       // skip restore），且白白下载第 0 首。initialIndex/initialPosition 属于
       // 加载请求本身，超时放行后仍在首次激活时生效。
       final position = await SharedPreferencesService.getPlayPosition();
-      final restoreIndex = restored != null && restored.$2 < x.playlist.length
-          ? restored.$2
-          : null;
+      final restore = resolveRestoreState(
+          restored?.$2, x.playlist.length, position);
+      x._restoreIndex = restore?.index;
+      final restoreIndex = restore?.index;
+      final restorePosition = restore?.position;
+      Future<void> loadRestored() => x.player
+          .setAudioSource(x.playlist,
+              preload: false,
+              initialIndex: restoreIndex,
+              initialPosition: restorePosition)
+          .timeout(const Duration(seconds: 5));
       try {
-        await x.player
-            .setAudioSource(x.playlist,
-                preload: false,
-                initialIndex: restoreIndex,
-                initialPosition: restoreIndex != null && position > 0
-                    ? Duration(seconds: position)
-                    : null)
-            .timeout(const Duration(seconds: 5));
+        await loadRestored();
       } on UnimplementedError catch (e) {
         if (e.toString().contains('setAutomaticallyWaitsToMinimizeStalling')) {
           _logger.warning(
               'AudioService._init: Windows setAutomaticallyWaitsToMinimizeStalling '
               '未实现，忽略并重试加载');
           try {
-            await x.player
-                .setAudioSource(x.playlist,
-                    preload: false,
-                    initialIndex: restoreIndex,
-                    initialPosition: restoreIndex != null && position > 0
-                        ? Duration(seconds: position)
-                        : null)
-                .timeout(const Duration(seconds: 5));
+            await loadRestored();
           } catch (e2) {
             _logger
                 .severe('AudioService._init: retry setAudioSource failed: $e2');
@@ -261,6 +282,27 @@ class AudioService {
       } catch (e) {
         _logger
             .warning('AudioService._init: setAudioSource failed/timeout: $e');
+      }
+
+      // 「点播放前曲目/进度显示错误」修复：preload:false 挂载只把
+      // initialIndex/initialPosition 记进 just_audio 的内部 load request，
+      // idle 平台不会广播 playbackEvent，Dart 层 currentIndex 仍为 null、
+      // SequenceState.currentIndex 按 0 回退，position 为 0。于是迷你播放条
+      // 与播放页在用户点播放前显示第 0 首 / 0 秒，点播放激活后才跳到正确
+      // 曲目和进度。
+      //
+      // 这里显式 load()：激活平台并按 initialIndex/initialPosition 真正加载
+      // 当前曲，原生广播事件后 currentIndex/positionStream 立即同步。只需
+      // 加载恢复的那一首（useLazyPreparation:true + preload 队列不整体下载），
+      // 不会引发启动预取风暴。不能用 seek() 代替——seek() 会先
+      // resetInitialSeekValues() 抹掉 initialIndex，首次激活反而从第 0 首开始。
+      // timeout 只放弃 Dart 侧等待，底层加载继续，激活仍按恢复参数进行。
+      if (restore != null) {
+        try {
+          await x.player.load().timeout(const Duration(seconds: 5));
+        } catch (e) {
+          _logger.warning('AudioService._init: load restored item failed: $e');
+        }
       }
       await x.restorePlayMode();
 
@@ -987,7 +1029,13 @@ class AudioService {
       // 不能当新曲进度落盘——统一写 0，新曲从头；真实进度由定时保存、
       // 暂停落盘与 seek discontinuity 回调维护。
       // 启动恢复期跳过：BehaviorSubject 重放触发的首次回调会覆盖 initialPosition。
-      if (!_restoringPlaybackState) {
+      // 另外 load() 超时后底层仍可能延迟广播恢复曲目的 index，那时
+      // _restoringPlaybackState 已置 false，首次见到恢复曲目时同样不能
+      // 写 0；否则下次启动从开头播（点播放前显示正确但进度被抹掉）。
+      final isDeferredRestore =
+          index == _restoreIndex && !_restoreTrackSeen;
+      if (isDeferredRestore) _restoreTrackSeen = true;
+      if (!_restoringPlaybackState && !isDeferredRestore) {
         unawaited(SharedPreferencesService.setPlaybackState(index, 0));
       }
       _historyUpdateCnt = 0;

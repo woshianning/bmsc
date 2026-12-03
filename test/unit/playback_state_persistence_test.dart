@@ -10,6 +10,7 @@
 //    调用方 await 后立即返回、队列可能尚未落盘；现改为 return 交回写入链。
 library;
 
+import 'package:bmsc/service/audio_service.dart' show resolveRestoreState;
 import 'package:bmsc/service/shared_preferences_service.dart';
 import 'package:flutter/widgets.dart';
 import 'package:just_audio/just_audio.dart';
@@ -48,6 +49,31 @@ void main() {
           reason: 'await savePlaylist 后队列应已写入，fire-and-forget 会失败');
       expect(prefs.getInt('currentIndex'), 3);
       expect(prefs.getString('playlist'), '[]');
+    });
+  });
+
+  group('启动恢复参数（点播放前 UI 显示正确曲目/进度）', () {
+    test('保存的曲目在范围内时按该曲目与进度恢复', () {
+      final r = resolveRestoreState(4, 10, 125);
+      expect(r, isNotNull);
+      expect(r!.index, 4);
+      expect(r.position, const Duration(seconds: 125));
+    });
+
+    test('进度为 0 时仍指向保存曲目，不回退到第 0 首', () {
+      final r = resolveRestoreState(6, 10, 0);
+      expect(r, isNotNull);
+      expect(r!.index, 6, reason: '进度 0 不应导致恢复序号丢失');
+      expect(r.position, Duration.zero);
+    });
+
+    test('序号越界或负数时不恢复（避免非法 index）', () {
+      expect(resolveRestoreState(10, 10, 5), isNull);
+      expect(resolveRestoreState(12, 10, 5), isNull);
+      expect(resolveRestoreState(-1, 10, 5), isNull);
+      expect(resolveRestoreState(null, 10, 5), isNull);
+      expect(resolveRestoreState(0, 0, 5), isNull,
+          reason: '空队列不应恢复任何曲目');
     });
   });
 }

@@ -15,12 +15,17 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   dio: ^5.9.2
-  just_audio: ^0.10.6
-  just_audio_media_kit: ^2.1.0
+  # 精确锁定：ConcatenatingAudioSource / guarded seek / watchdog 等播放稳定性修复
+  # 均基于 0.10.6 的行为，避免自动升级到 0.11+ 破坏播放列表与恢复态逻辑。
+  just_audio: 0.10.6
+  # 仅 Linux 启用 media_kit 后端（见 main.dart 的 ensureInitialized）；
+  # Windows 使用 just_audio_windows_plus，macOS 使用原生 AVAudioPlayer，
+  # Android/iOS 使用 just_audio_background。不要合并上游的
+  # dependency_overrides: just_audio_media_kit → packages/just_audio_media_kit，
+  # 否则会与 Windows 后端争抢 JustAudioPlatform.instance 并替换已验证的播放核心。
+  just_audio_media_kit: ">=2.1.0 <2.2.0"
   media_kit_libs_linux: ^1.2.1
-  just_audio_windows_plus: ^0.5.3 
-  # macOS 使用 just_audio 原生 AVAudioPlayer 后端（见 main.dart），
-  # 不启用 media_kit，因此不需要 media_kit_libs_macos_audio。
+  just_audio_windows_plus: ^0.5.3
   sqflite_common_ffi: ^2.3.4
   # ✅ 新增：桌面端 FFI 需要打包 sqlite3 动态库
   sqlite3_flutter_libs: ^0.5.26

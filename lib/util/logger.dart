@@ -1,6 +1,7 @@
-import 'package:logging/logging.dart';
-import 'package:flutter/foundation.dart';
 import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:logging/logging.dart';
 
 import '../service/shared_preferences_service.dart';
 
@@ -8,12 +9,14 @@ class LoggerUtils {
   static const String _loggingEnabledKey = 'logging_enabled';
   static const String _loggingLevelKey = 'logging_level';
   static final List<LogRecord> _logs = [];
+
   /// 内存日志上限：日志只存内存，开启后长时间播放（每次代理请求、每 5 秒
   /// 进度保存都会记一条）会无限增长。超限时成批丢弃最早的记录，避免
-  /// 每条都挪动列表，也减少日志页多选范围（按下标）错位的次数。
+  /// 每条都挪动列表，也减少日志页多选范围（按下标）错位的次数
   static const int _maxLogs = 6000;
   static const int _trimBatch = 1000;
   static final _logStream = StreamController<LogRecord>.broadcast();
+  static StreamSubscription<LogRecord>? _recordSubscription;
   static bool _isLoggingEnabled = kDebugMode;
 
   static Future<void> init() async {
@@ -30,23 +33,31 @@ class LoggerUtils {
           Level.ALL;
     }
 
-    Logger.root.onRecord.listen((record) {
+    await _recordSubscription?.cancel();
+    _recordSubscription = Logger.root.onRecord.listen((record) {
       if (!_isLoggingEnabled) return;
       _logs.add(record);
       if (_logs.length > _maxLogs) _logs.removeRange(0, _trimBatch);
-      _logStream.add(record);
+      if (!_logStream.isClosed) {
+        _logStream.add(record);
+      }
 
       if (!kDebugMode) {
         return;
       }
-      debugPrint(
-          '${record.level.name}: ${record.time}: ${record.loggerName}: ${record.message}');
-      if (record.error != null) {
-        debugPrint('Error: ${record.error}');
-      }
-      if (record.stackTrace != null) {
-        debugPrint('Stack trace:\n${record.stackTrace}');
-      }
+      // Logger.root's controller is synchronous, and main()'s zone hook turns
+      // print() into another log call. Print from the root zone so the hook
+      // doesn't capture our own console output and re-enter Logger.root.
+      Zone.root.run(() {
+        debugPrint(
+            '${record.level.name}: ${record.time}: ${record.loggerName}: ${record.message}');
+        if (record.error != null) {
+          debugPrint('Error: ${record.error}');
+        }
+        if (record.stackTrace != null) {
+          debugPrint('Stack trace:\n${record.stackTrace}');
+        }
+      });
     });
   }
 
@@ -92,6 +103,8 @@ class LoggerUtils {
   }
 
   static Future<void> dispose() async {
-    _logStream.close();
+    await _recordSubscription?.cancel();
+    _recordSubscription = null;
+    await _logStream.close();
   }
 }

@@ -5,7 +5,9 @@ import 'package:bmsc/database_manager.dart';
 import 'package:bmsc/model/download_task.dart';
 import 'package:bmsc/service/bilibili_service.dart';
 import 'package:bmsc/service/shared_preferences_service.dart';
-import 'package:bmsc/util/download_range_plan.dart';
+import 'package:bmsc/util/audio_export.dart';
+import 'package:bmsc/util/audio_download.dart';
+import 'package:bmsc/util/local_file_names.dart';
 import 'package:bmsc/util/logger.dart';
 import 'package:path/path.dart' as path;
 import 'package:dio/dio.dart';
@@ -22,6 +24,9 @@ class DownloadManager {
   final _downloadQueue = Queue<DownloadTask>();
   final _activeDownloads = <String>{};
   final _cancelTokens = <String, CancelToken>{};
+  /// 正在进行中的任务占用的目标路径（taskId -> targetPath），防止并发同名
+  /// 任务选中同一文件名互相覆盖
+  final _reservedTargetPaths = <String, String>{};
   bool _processingQueue = false;
 
   final _taskController = BehaviorSubject<Map<String, DownloadTask>>.seeded({});
@@ -57,7 +62,7 @@ class DownloadManager {
         return handler.next(options);
       },
     ));
-    instance._init();
+    await instance._init();
     return instance;
   }
 
@@ -124,20 +129,7 @@ class DownloadManager {
           continue;
         }
 
-        final existingTask =
-            await DatabaseManager.getDownloadTask(bvid, part.cid);
-        if (existingTask != null) {
-          continue;
-        }
-
-        final task = DownloadTask(
-          bvid: bvid,
-          cid: part.cid,
-          status: DownloadStatus.pending,
-        );
-
-        await DatabaseManager.saveDownloadTask(task);
-        _downloadQueue.add(task);
+        await _enqueue(bvid, part.cid);
       }
 
       // Update the task controller with the latest tasks
@@ -150,19 +142,7 @@ class DownloadManager {
 
   Future<void> addTasks(List<(String, int)> bvidscids) async {
     for (var (bvid, cid) in bvidscids) {
-      final existingTask = await DatabaseManager.getDownloadTask(bvid, cid);
-      if (existingTask != null) {
-        continue;
-      }
-
-      final task = DownloadTask(
-        bvid: bvid,
-        cid: cid,
-        status: DownloadStatus.pending,
-      );
-
-      await DatabaseManager.saveDownloadTask(task);
-      _downloadQueue.add(task);
+      await _enqueue(bvid, cid);
     }
 
     // Update the task controller with the latest tasks
@@ -180,6 +160,7 @@ class DownloadManager {
       _cancelTokens.remove(taskId)?.cancel('Removed by user');
       _downloadQueue.removeWhere((t) => '${t.bvid}-${t.cid}' == taskId);
       _activeDownloads.remove(taskId);
+      _reservedTargetPaths.remove(taskId);
     }
 
     // First, get all paths outside the transaction
@@ -209,7 +190,7 @@ class DownloadManager {
     // .temp files from paused/interrupted downloads)
     for (final path in pathsToDelete) {
       if (path != null) {
-        for (final p in [path, '$path.temp']) {
+        for (final p in AudioExportPaths(path).all) {
           final file = File(p);
           if (await file.exists()) {
             await file.delete();
@@ -271,25 +252,35 @@ class DownloadManager {
     final cid = int.tryParse(parts[1]);
     if (cid == null) return;
 
-    final task = await DatabaseManager.getDownloadTask(bvid, cid);
-    if (task == null) return;
-
-    if (task.status == DownloadStatus.paused ||
-        task.status == DownloadStatus.failed) {
-      task.status = DownloadStatus.pending;
-      task.error = null;
-      await DatabaseManager.updateDownloadTaskStatus(
-          bvid, cid, DownloadStatus.pending);
-      // 清掉上次的失败原因，避免重试时旧报错残留在界面上
-      await DatabaseManager.updateDownloadTaskError(bvid, cid, null);
-      _downloadQueue.add(task);
-
-      // Update the task controller with the latest tasks
-      final updatedTasks = await tasks;
-      _taskController.add(updatedTasks);
-
+    if (await _enqueue(bvid, cid, resumeOnly: true)) {
+      _taskController.add(await tasks);
       _processQueue();
     }
+  }
+
+  /// 从分集弹窗或批量下载重新选中失败/暂停项时复用原任务，保留续传文件。
+  Future<bool> _enqueue(String bvid, int cid, {bool resumeOnly = false}) async {
+    final existing = await DatabaseManager.getDownloadTask(bvid, cid);
+    if (existing == null) {
+      if (resumeOnly) return false;
+      final task = DownloadTask(bvid: bvid, cid: cid);
+      await DatabaseManager.saveDownloadTask(task);
+      _downloadQueue.add(task);
+    } else {
+      if (!existing.canResume) return false;
+      final db = await DatabaseManager.database;
+      final changed = await db.update(
+        DatabaseManager.downloadTaskTable,
+        {'status': DownloadStatus.pending.index, 'error': null},
+        where: 'bvid = ? AND cid = ? AND status = ?',
+        whereArgs: [bvid, cid, existing.status.index],
+      );
+      if (changed == 0) return false;
+      existing.status = DownloadStatus.pending;
+      existing.error = null;
+      _downloadQueue.add(existing);
+    }
+    return true;
   }
 
   Future<void> cancelTask(String taskId) async {
@@ -311,15 +302,14 @@ class DownloadManager {
 
     _downloadQueue.removeWhere((t) => '${t.bvid}-${t.cid}' == taskId);
     _activeDownloads.remove(taskId);
+    _reservedTargetPaths.remove(taskId);
 
     if (task.targetPath != null) {
-      final file = File(task.targetPath!);
-      if (await file.exists()) {
-        await file.delete();
-      }
-      final tempFile = File('${task.targetPath}.temp');
-      if (await tempFile.exists()) {
-        await tempFile.delete();
+      for (final p in AudioExportPaths(task.targetPath!).all) {
+        final file = File(p);
+        if (await file.exists()) {
+          await file.delete();
+        }
       }
     }
 
@@ -342,19 +332,25 @@ class DownloadManager {
       // a dialog. The old permission gate therefore cleared the queue
       // on every Android 13+ device and left all tasks stuck in
       // "waiting" forever.
-      if (Platform.isAndroid && !await _ensureDownloadPathWritable()) {
+      var writable = await _ensureDownloadPathWritable();
+      if (Platform.isAndroid && !writable) {
         // On Android 12 and below, granting WRITE_EXTERNAL_STORAGE
         // restores raw path access to shared storage, so ask once. On
         // Android 13+ this request is auto-denied (no dialog) and
         // scoped storage rules apply instead; the re-probe below
         // decides whether we can proceed.
-        final status = await Permission.storage.status;
-        if (!status.isGranted) {
-          await Permission.storage.request();
+        try {
+          final status = await Permission.storage.status;
+          if (!status.isGranted) {
+            await Permission.storage.request();
+          }
+        } catch (e) {
+          _logger.warning('Storage permission request failed: $e');
         }
+        writable = await _ensureDownloadPathWritable();
       }
 
-      if (!await _ensureDownloadPathWritable()) {
+      if (!writable) {
         _logger.warning(
             'Download path not writable, failing queued tasks: $downloadPath');
         await _failQueuedTasks('无法写入下载目录，请到 设置 → 下载路径 更换目录后重试');
@@ -401,9 +397,9 @@ class DownloadManager {
         return;
       }
 
-      final fileName = '${task.bvid}-${task.cid}.m4a';
-      final targetPath =
-          path.join(downloadPath, fileName.replaceAll(' ', '-'));
+      final exportInfo = await loadTrackExportInfo(task.bvid, task.cid);
+      final targetPath = await _resolveTargetPath(task, dbTask, exportInfo);
+      _reservedTargetPaths[taskId] = targetPath;
 
       // Update the target path with a targeted column update: a full-row
       // REPLACE here would clobber a concurrently written pause/cancel
@@ -420,6 +416,7 @@ class DownloadManager {
       if (!claimed) {
         _logger.info('Task $taskId no longer pending, skipping');
         _activeDownloads.remove(taskId);
+        _reservedTargetPaths.remove(taskId);
         _processQueue();
         return;
       }
@@ -431,14 +428,29 @@ class DownloadManager {
 
       final localPath =
           await DatabaseManager.getCachedPath(task.bvid, task.cid);
-      if (localPath != null) {
+      // 系统可能已清理缓存文件，记录仍存在时回退到网络下载。
+      final cached = localPath == null ? null : await File(localPath).stat();
+      if (localPath != null &&
+          cached != null &&
+          cached.type == FileSystemEntityType.file &&
+          cached.size > 0) {
         _logger
-            .info('Cached file found, copying it to target path: $localPath');
-        await File(localPath).copy(targetPath);
+            .info('Cached file found, exporting with metadata to: $targetPath');
+        await writeAudioWithMetadata(
+          source: File(localPath),
+          target: File(targetPath),
+          info: exportInfo,
+        );
 
         // 拷贝窗口内用户可能暂停/取消：收尾前复核（否则刚被删除的
         // 下载记录会被后续写入"复活"）
         if (cancelToken.isCancelled) {
+          final f = File(targetPath);
+          if (await f.exists()) {
+            try {
+              await f.delete();
+            } catch (_) {}
+          }
           _handleDownloadError(task, taskId, 'Download cancelled');
           return;
         }
@@ -468,6 +480,7 @@ class DownloadManager {
 
         _activeDownloads.remove(taskId);
         _cancelTokens.remove(taskId);
+        _reservedTargetPaths.remove(taskId);
         task.cancelToken = null;
 
         // Update the task controller with the latest tasks
@@ -486,128 +499,34 @@ class DownloadManager {
 
       final audios = await (await BilibiliService.instance)
           .getAudio(task.bvid, task.cid);
-      final url = audios?.first.baseUrl;
-      if (url == null) {
-        throw Exception('Failed to get audio URL');
-      }
-
-      final tempPath = '$targetPath.temp';
-      int startBytes = 0;
-
-      if (await File(tempPath).exists()) {
-        startBytes = await File(tempPath).length();
-        _logger.info('Resuming download from $startBytes bytes');
-      }
-
-      final options = Options(
-        headers: {
-          'Range': 'bytes=$startBytes-',
-        },
-        responseType: ResponseType.stream,
-        // 416 (Range Not Satisfiable) means the temp file already holds
-        // the entire file; handle it instead of failing the task.
-        validateStatus: (status) =>
-            status != null && (status < 300 || status == 416),
-      );
-
-      final response = await _dio
-          .get(url, options: options, cancelToken: cancelToken)
-          .timeout(const Duration(seconds: 60), onTimeout: () {
-        _abortTask(task, taskId, '连接超时：服务器 60 秒内未响应');
-        throw TimeoutException('download response timed out');
-      });
-
-      final body = response.data.stream as Stream<List<int>>;
-      final plan = resolveDownloadRangePlan(
-        startBytes: startBytes,
-        statusCode: response.statusCode,
-        contentRange: response.headers.value('content-range'),
-        contentLength: response.headers.value('content-length'),
-      );
-
-      if (plan.mode == DownloadRangeMode.finalize) {
-        // The temp file already contains the whole file (e.g. a previous
-        // attempt died right before renaming): finalize it directly.
-        _logger.info('Range not satisfiable, finalizing temp file');
-        unawaited(body.drain<void>().catchError((_) {}));
-      } else {
-        if (plan.mode == DownloadRangeMode.restart && startBytes > 0) {
-          // The server ignored the Range header and is sending the whole
-          // file; appending that to the partial temp file would corrupt
-          // the result, so restart from scratch.
-          _logger.info('Server ignored Range header, restarting from 0');
-          await File(tempPath).delete();
-          startBytes = 0;
-        }
-        final resumed = plan.mode == DownloadRangeMode.resume;
-        final totalBytes = plan.totalBytes;
-
-        final file = File(tempPath);
-        final raf =
-            await file.open(mode: resumed ? FileMode.append : FileMode.write);
-
-        int received = startBytes;
-        double lastProgress = 0;
-        double lastDbProgress = 0;
-        int lastUpdateTime = DateTime.now().millisecondsSinceEpoch;
-        const progressThreshold = 0.01; // Update stream every 1% change
-        const dbProgressThreshold = 0.05; // Persist to DB every 5% change
-        const timeThreshold = 100; // Or every 100ms, whichever comes first
-        const stallTimeout = Duration(seconds: 60);
-
-        // Watchdog: without it a stalled connection keeps the task
-        // "downloading" forever and holds a concurrency slot.
-        Timer? stallTimer;
-        void armStallTimer() {
-          stallTimer?.cancel();
-          stallTimer = Timer(stallTimeout, () {
-            _abortTask(task, taskId,
-                '下载超时：${stallTimeout.inSeconds} 秒未收到数据');
-          });
-        }
-
-        armStallTimer();
-        try {
-          await for (final List<int> chunk in body) {
-            armStallTimer();
-            await raf.writeFrom(chunk);
-            received += chunk.length;
-            if (totalBytes != -1) {
-              final progress = received / totalBytes;
-              final now = DateTime.now().millisecondsSinceEpoch;
-              final timeDiff = now - lastUpdateTime;
-
-              // Update if progress changed significantly or enough time has passed
-              if ((progress - lastProgress).abs() >= progressThreshold ||
-                  timeDiff >= timeThreshold) {
-                task.progress = progress;
-
-                // Update the task controller at full frequency
-                _taskController.add({..._taskController.value, taskId: task});
-
-                // Persist progress to the database at a lower frequency
-                if ((progress - lastDbProgress).abs() >= dbProgressThreshold) {
-                  DatabaseManager.updateDownloadTaskProgress(
-                      task.bvid, task.cid, progress);
-                  lastDbProgress = progress;
-                }
-
-                lastProgress = progress;
-                lastUpdateTime = now;
-              }
-            }
+      final audio = audios?.firstOrNull;
+      final tempPath = AudioExportPaths(targetPath).partial;
+      var lastProgress = 0.0;
+      var lastDbProgress = 0.0;
+      final elapsed = Stopwatch()..start();
+      await downloadAudioToFile(
+        dio: _dio,
+        urls: audio == null ? const [] : [audio.baseUrl, ...audio.backupUrl],
+        file: File(tempPath),
+        cancelToken: cancelToken,
+        onProgress: (progress) {
+          if (cancelToken.isCancelled) return;
+          // 每 1% 或 100ms 更新界面，每 5% 持久化一次。
+          if ((progress - lastProgress).abs() < 0.01 &&
+              elapsed.elapsedMilliseconds < 100) {
+            return;
           }
-        } catch (e) {
-          stallTimer?.cancel();
-          await raf.close();
-          _handleDownloadError(task, taskId, e);
-          return;
-        } finally {
-          stallTimer?.cancel();
-        }
-
-        await raf.close();
-      }
+          task.progress = progress;
+          _taskController.add({..._taskController.value, taskId: task});
+          if ((progress - lastDbProgress).abs() >= 0.05) {
+            DatabaseManager.updateDownloadTaskProgress(
+                task.bvid, task.cid, progress);
+            lastDbProgress = progress;
+          }
+          lastProgress = progress;
+          elapsed.reset();
+        },
+      );
 
       if (cancelToken.isCancelled) {
         _handleDownloadError(task, taskId, 'Download cancelled');
@@ -615,13 +534,14 @@ class DownloadManager {
       }
 
       try {
-        // Remove any existing target file before renaming
-        final targetFile = File(targetPath);
-        if (await targetFile.exists()) {
-          await targetFile.delete();
-        }
-        // Rename temp file to target file before database operations
-        await File(tempPath).rename(targetPath);
+        // 写入内嵌歌名/歌手/专辑/封面标签后原子改名到目标路径，再通知
+        // Android MediaStore 扫描（#29）
+        await writeAudioWithMetadata(
+          source: File(tempPath),
+          target: File(targetPath),
+          info: exportInfo,
+          moveSource: true,
+        );
 
         _logger.info('Download task ${task.bvid}-${task.cid} completed');
 
@@ -665,6 +585,7 @@ class DownloadManager {
 
       _activeDownloads.remove(taskId);
       _cancelTokens.remove(taskId);
+      _reservedTargetPaths.remove(taskId);
       task.cancelToken = null;
 
       // Update the task controller with the latest tasks
@@ -679,22 +600,6 @@ class DownloadManager {
     _processQueue();
   }
 
-  /// Mark [taskId] as failed with [message] and abort its in-flight
-  /// request. Unlike a user pause, the failure is persisted and shown;
-  /// the subsequent cancel-delivered error is then treated as cleanup
-  /// only (the status has already been set here).
-  void _abortTask(DownloadTask task, String taskId, String message) {
-    final token = _cancelTokens[taskId];
-    if (token == null || token.isCancelled) return;
-    task.status = DownloadStatus.failed;
-    task.error = message;
-    DatabaseManager.updateDownloadTaskStatus(
-        task.bvid, task.cid, DownloadStatus.failed);
-    DatabaseManager.updateDownloadTaskError(task.bvid, task.cid, message);
-    _taskController.add({..._taskController.value, taskId: task});
-    token.cancel(message);
-  }
-
   /// Whether [downloadPath] is actually writable. A plain existence check
   /// is not enough: on scoped storage (Android 10+) the OS may reject
   /// raw path writes even for existing directories, so probe with a real
@@ -705,9 +610,14 @@ class DownloadManager {
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      final probe = File(path.join(downloadPath, '.write_probe'));
-      await probe.writeAsString('probe');
-      await probe.delete();
+      final probe = File(path.join(downloadPath,
+          '.bmsc_probe_${DateTime.now().microsecondsSinceEpoch}.m4a'));
+      await probe.create(exclusive: true);
+      try {
+        await probe.writeAsString('probe');
+      } finally {
+        await probe.delete();
+      }
       return true;
     } catch (e) {
       _logger.warning('Download path "$downloadPath" is not writable: $e');
@@ -744,14 +654,77 @@ class DownloadManager {
     _taskController.close();
   }
 
+  /// 为下载任务解析目标路径：优先以 `歌名 - 歌手.m4a` 命名，冲突时追加
+  /// ` (cid)` 或递增序号；暂停续传的任务沿用原路径（若之前为旧版
+  /// `bvid-cid.m4a` 临时文件则顺带迁移到新可读名）。
+  Future<String> _resolveTargetPath(
+    DownloadTask task,
+    DownloadTask dbTask,
+    TrackExportInfo info,
+  ) async {
+    final taskId = '${task.bvid}-${task.cid}';
+    final legacyName = '${task.bvid}-${task.cid}.m4a';
+    final existingTarget = dbTask.targetPath;
+
+    if (existingTarget != null &&
+        path.dirname(existingTarget) == downloadPath &&
+        path.basename(existingTarget) != legacyName &&
+        File(AudioExportPaths(existingTarget).partial).existsSync()) {
+      return existingTarget;
+    }
+
+    final existingOwnPath =
+        await DatabaseManager.getDownloadPath(task.bvid, task.cid);
+    final desiredName = buildDownloadFileName(
+      title: info.title,
+      artist: info.artist,
+      bvid: task.bvid,
+      cid: task.cid,
+    );
+
+    bool isTaken(String fileName) {
+      final candidate = path.join(downloadPath, fileName);
+      if (candidate == existingOwnPath) return false;
+      if (_reservedTargetPaths.entries
+          .any((e) => e.key != taskId && e.value == candidate)) {
+        return true;
+      }
+      return File(candidate).existsSync() ||
+          File(AudioExportPaths(candidate).partial).existsSync();
+    }
+
+    String chosenName;
+    if (!isTaken(desiredName)) {
+      chosenName = desiredName;
+    } else {
+      final withCid = appendCidToFileName(desiredName, task.cid);
+      chosenName = uniqueFileName(withCid, isTaken);
+    }
+    final targetPath = path.join(downloadPath, chosenName);
+
+    // 迁移升级前暂停遗留的旧版 `bvid-cid.m4a.temp`，避免白白重下
+    if (existingTarget != null && existingTarget != targetPath) {
+      final oldTemp = File(AudioExportPaths(existingTarget).partial);
+      final newTemp = File(AudioExportPaths(targetPath).partial);
+      if (await oldTemp.exists() && !await newTemp.exists()) {
+        try {
+          await oldTemp.rename(newTemp.path);
+        } catch (e) {
+          _logger.warning('migrate legacy temp file failed: $e');
+        }
+      }
+    }
+    return targetPath;
+  }
+
   void _handleDownloadError(DownloadTask task, String taskId, dynamic error) {
     final cancelToken = _cancelTokens.remove(taskId);
     _activeDownloads.remove(taskId);
+    _reservedTargetPaths.remove(taskId);
     task.cancelToken = null;
 
     if (cancelToken != null && cancelToken.isCancelled) {
-      // Cancelled by pauseTask/cancelTask (status handled there) or by
-      // _abortTask (failure already persisted); cleanup only.
+      // pauseTask/cancelTask 已处理状态，此处仅清理。
       _processQueue();
       return;
     }

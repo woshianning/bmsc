@@ -32,6 +32,7 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _hasMore = false;
   bool _isLoading = false;
   bool _searchFailed = false;
+  String _searchError = '加载失败，请重试';
   int _searchToken = 0;
   int _curPage = 1;
   String _curSearch = "";
@@ -134,8 +135,10 @@ class _SearchScreenState extends State<SearchScreen> {
           autofocus: true,
           focusNode: _focusNode,
           controller: fieldTextController,
+          // 键盘回车键显示「搜索」；提示可粘贴链接（合集/b23 等）
+          textInputAction: TextInputAction.search,
           decoration: const InputDecoration(
-            hintText: '搜索歌曲...',
+            hintText: '搜索或粘贴链接',
             border: InputBorder.none,
           ),
           onChanged: _onSearchChanged,
@@ -163,7 +166,7 @@ class _SearchScreenState extends State<SearchScreen> {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Text('加载失败，请检查网络后重试'),
+              Text(_searchError, textAlign: TextAlign.center),
               const SizedBox(height: 8),
               FilledButton(onPressed: loadMore, child: const Text('重试')),
             ],
@@ -227,7 +230,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ? vid.pic
           : vid.pic.startsWith('//')
               ? 'https:${vid.pic}'
-              : 'https://$vid.pic',
+              : 'https://${vid.pic}',
       title: stripHtmlIfNeeded(vid.title),
       author: vid.author,
       len: duration,
@@ -399,9 +402,11 @@ class _SearchScreenState extends State<SearchScreen> {
     _debounceTimer = null;
     _suggestions = [];
     _searchToken++;
-    if (fromClipboard == true && _clipboardUrl != null) {
+    final urlText = fromClipboard ? _clipboardUrl : value;
+    if (urlText != null) {
+      // 输入框直接粘贴链接回车，或从剪贴板提示条进入，均先尝试解析
       // UP 主 season 合集链接（space.bilibili.com/<mid>/lists/<id>?type=season）
-      final seasonLink = await getSeasonLinkFromUrl(_clipboardUrl!);
+      final seasonLink = await getSeasonLinkFromUrl(urlText);
       if (!mounted) return;
       if (seasonLink != null) {
         _focusNode.unfocus();
@@ -412,7 +417,9 @@ class _SearchScreenState extends State<SearchScreen> {
                     mid: seasonLink.mid, seasonId: seasonLink.seasonId)));
         return;
       }
-      final vidDetail = await getVidDetailFromUrl(_clipboardUrl!);
+
+      final vidDetail = await getVidDetailFromUrl(urlText);
+      if (!mounted) return;
       if (vidDetail != null) {
         setState(() {
           _hasMore = false;
@@ -467,15 +474,22 @@ class _SearchScreenState extends State<SearchScreen> {
       if (!mounted || token != _searchToken) return;
       setState(() {
         _searchFailed = ret == null;
+        _searchError = '加载失败，请重试';
         if (ret != null) {
           _hasMore = ret.page < ret.numPages;
           _curPage++;
           vidList.addAll(ret.result);
         }
       });
-    } catch (_) {
+    } catch (e) {
       if (mounted && token == _searchToken) {
-        setState(() => _searchFailed = true);
+        setState(() {
+          _searchFailed = true;
+          final message = e.toString().replaceFirst('Exception: ', '');
+          // 412 风控等服务端明确错误直接透出，便于按提示处理
+          _searchError =
+              message.contains('错误代码 412') ? message : '加载失败，请重试';
+        });
       }
     } finally {
       if (token == _searchToken) {

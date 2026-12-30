@@ -347,6 +347,7 @@ class _FavDetailScreenState extends State<FavDetailScreen> {
               onPressed: _toggleViewMode,
             ),
             IconButton(
+              tooltip: isSearching ? '关闭搜索' : '搜索',
               icon: Icon(isSearching ? Icons.close : Icons.search),
               onPressed: _toggleSearch,
             ),

@@ -54,6 +54,45 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
+# === 构建前检查：恢复 cpp_client_wrapper ===
+# `flutter pub get` 会清空 flutter/ephemeral/cpp_client_wrapper 下已入库的 6 个 .cc
+# 与 include 头文件，随后 MSBuild 报 C1083（找不到 core_implementations.cc 等）。
+# 构建前若检测到缺失，优先从 git 已提交版本恢复，其次从 Flutter SDK 的
+# windows-x64 engine artifacts 复制，避免每次 pub get 后手工执行 git checkout。
+set(BMSC_WRAPPER_DIR "${FLUTTER_MANAGED_DIR}/ephemeral/cpp_client_wrapper")
+if(NOT EXISTS "${BMSC_WRAPPER_DIR}/core_implementations.cc")
+  message(STATUS "cpp_client_wrapper missing after pub get, restoring...")
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}/.."
+              checkout HEAD -- windows/flutter/ephemeral/cpp_client_wrapper
+      RESULT_VARIABLE BMSC_WRAPPER_RESTORE_RC
+      OUTPUT_QUIET ERROR_QUIET
+    )
+  endif()
+  if(NOT EXISTS "${BMSC_WRAPPER_DIR}/core_implementations.cc")
+    if(NOT FLUTTER_ROOT)
+      file(STRINGS "${FLUTTER_MANAGED_DIR}/ephemeral/generated_config.cmake"
+           BMSC_FLUTTER_ROOT_LINE REGEX "^file\\(TO_CMAKE_PATH .*FLUTTER_ROOT\\)")
+      if(BMSC_FLUTTER_ROOT_LINE)
+        string(REGEX MATCH "\"([^\"]+)\"" BMSC_MATCHED "${BMSC_FLUTTER_ROOT_LINE}")
+        if(CMAKE_MATCH_1)
+          file(TO_CMAKE_PATH "${CMAKE_MATCH_1}" FLUTTER_ROOT)
+        endif()
+      endif()
+    endif()
+    set(BMSC_SDK_WRAPPER "${FLUTTER_ROOT}/bin/cache/artifacts/engine/windows-x64/cpp_client_wrapper")
+    if(FLUTTER_ROOT AND EXISTS "${BMSC_SDK_WRAPPER}/core_implementations.cc")
+      file(COPY "${BMSC_SDK_WRAPPER}/" DESTINATION "${BMSC_WRAPPER_DIR}")
+    endif()
+  endif()
+  if(NOT EXISTS "${BMSC_WRAPPER_DIR}/core_implementations.cc")
+    message(FATAL_ERROR "Failed to restore cpp_client_wrapper. Run: git checkout -- windows/flutter/ephemeral/cpp_client_wrapper")
+  endif()
+  message(STATUS "cpp_client_wrapper restored.")
+endif()
+
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
+import 'package:bmsc/audio/audio_recovery_policy.dart';
 import 'package:bmsc/audio/lazy_audio_source.dart';
 import 'package:bmsc/database_manager.dart';
 import 'package:bmsc/model/local_track.dart';
@@ -195,6 +196,12 @@ class AudioService {
   /// 不得再改队列、跳转或开播——否则最终播放的是先点的那首（#8）。
   int _playGeneration = 0;
   bool _isStalePlay(int gen) => gen != _playGeneration;
+
+  /// 用户发起新的播放/切歌：递增代际并使在途的音源恢复退避任务全部失效。
+  int _bumpPlayGeneration() {
+    _recoveryPolicy.invalidatePending();
+    return ++_playGeneration;
+  }
   double? _volumeBeforeDuck;
   double? _userVolumeBeforeFade;
 
@@ -221,12 +228,10 @@ class AudioService {
   AudioSource? _watchdogLoadingSource;
   Duration _watchdogLoadingPosition = Duration.zero;
 
-  // Source error / 卡死自动恢复：按 bvid:cid 限流，避免网络持续故障时无限重建音源。
-  // 计数在窗口内累加，超过上限后放弃自动恢复，交还用户手动操作。
-  final Map<String, int> _recoveryAttempts = {};
-  final Map<String, DateTime> _recoveryWindowStart = {};
-  static const int _maxRecoveryAttempts = 3;
-  static const Duration _recoveryWindow = Duration(minutes: 5);
+  // Source error / 卡死自动恢复：带退避（1/2/4 秒）与代际失效的策略，
+  // 避免 CDN 抖动时的重建风暴与网络持续故障时无限重建；切歌后丢弃在途
+  // 恢复任务，稳定播放时清零计数。保留本地 watchdog 与 guarded seek。
+  final _recoveryPolicy = AudioRecoveryPolicy();
 
   Stream<int?> get sleepTimerStream => _sleepTimerSubject.stream;
   Stream<double> get speedStream => _speedSubject.stream;
@@ -707,10 +712,11 @@ class AudioService {
       // 毫秒级抖动，直接比较 Duration 会误判为「进度在前进」而永不触发
       // watchdog（日志里表现为 integer 秒数恒定但 watchdog 沉默）。
       if (position.inSeconds != _watchdogLastPosition.inSeconds) {
-        // 进度在前进，音源正常。
+        // 进度在前进，音源正常；恢复后稳定播放，清零该源的退避计数。
         _watchdogLastPosition = position;
         _watchdogStallTicks = 0;
         _watchdogUnwedgedSources.remove(source);
+        _recoveryPolicy.reset(source);
         return;
       }
       _watchdogStallTicks++;
@@ -751,43 +757,36 @@ class AudioService {
     });
   }
 
-  /// 播放器进入错误态（如 Source error）后，重建当前音源并从原进度续播。
+  /// 播放器进入错误态（如 Source error）后，按退避策略重建当前音源并从原进度续播。
   ///
   /// 重建逻辑本身平台无关（仅操作 playlist 与 player），因此对所有平台开放：
   /// Android 上补上了此前完全缺失的自动恢复；iOS / 桌面端遇到同类错误同样会卡死，
-  /// 这层恢复对它们同样有益。进度停滞 watchdog 也复用本方法并共享下面的限流配额，
+  /// 这层恢复对它们同样有益。进度停滞 watchdog 也复用本方法并共享同一恢复策略，
   /// 避免 Source error 与停滞两条恢复路径叠加导致超额重建。
-  /// 按 bvid:cid 限流，避免 CDN 持续故障时无限重建音源。
-  Future<void> _recoverCurrentSource(AudioSource source,
-      {required String reason}) async {
+  /// [AudioRecoveryPolicy] 负责重试上限、1/2/4 秒退避与切歌后的代际失效；
+  /// 重建仍走本地 [_replaceCurrentSource]（已验证的 guarded seek 与原子落盘）。
+  void _recoverCurrentSource(AudioSource source, {required String reason}) {
     if (source is! LazyAudioSource) return;
     if (_hijacking) return;
-
     final extras = (source.tag as MediaItem?)?.extras;
-    final bvid = extras?['bvid'];
-    final cid = extras?['cid'];
-    if (bvid == null) return;
-    final key = '$bvid:$cid';
+    if (extras == null || extras['bvid'] == null) return;
 
-    final now = DateTime.now();
-    final windowStart = _recoveryWindowStart[key];
-    if (windowStart == null || now.difference(windowStart) > _recoveryWindow) {
-      _recoveryWindowStart[key] = now;
-      _recoveryAttempts[key] = 0;
-    }
-    final attempts = (_recoveryAttempts[key] ?? 0) + 1;
-    if (attempts > _maxRecoveryAttempts) {
-      _logger.severe(
-          'auto-recover: give up on $key after $_maxRecoveryAttempts attempts ($reason)');
-      return;
-    }
-    _recoveryAttempts[key] = attempts;
+    final task = _recoveryPolicy.schedule(source);
+    if (task == null) return; // 已有待执行恢复，或已达到重试上限
 
+    final key = '${extras['bvid']}:${extras['cid']}';
     _logger.warning(
-        'auto-recover: $reason, rebuilding $key (attempt $attempts/$_maxRecoveryAttempts)');
-    // Source error 时 player.playing 已为 false，必须强制续播，否则只是
-    // 把「卡死」变成「停在暂停态」，用户仍需手动干预。
-    await _replaceCurrentSource(source, forcePlay: true);
+        'auto-recover: $reason, rebuilding $key in ${task.delay.inSeconds}s '
+        '(attempt ${task.attempt}/${AudioRecoveryPolicy.maxAttempts})');
+    Timer(task.delay, () {
+      if (!_recoveryPolicy.consume(task)) return;
+      if (_hijacking || !identical(player.sequenceState.currentSource, source)) {
+        return;
+      }
+      // Source error 时 player.playing 已为 false，必须强制续播，否则只是
+      // 把「卡死」变成「停在暂停态」，用户仍需手动干预。
+      unawaited(_replaceCurrentSource(source, forcePlay: true));
+    });
   }
 
   Future<void> _replaceCurrentSource(AudioSource source,
@@ -820,6 +819,8 @@ class AudioService {
         localFile: file.existsSync() ? file : null,
         tag: tag,
       );
+      // 重建出的新源继承旧源已尝试次数，避免每次换源都重新获得完整重试配额。
+      _recoveryPolicy.inheritAttempt(source, fresh);
       _watchdogUnwedgedSources.add(fresh);
       try {
         _playlistShuffleOrder.anchorAfter(curIdx);
@@ -1232,7 +1233,7 @@ class AudioService {
 
   Future<void> playByBvid(String bvid, {int? preferCid}) async {
     _logger.info('Playing by BVID: $bvid (preferCid: $preferCid)');
-    final gen = ++_playGeneration;
+    final gen = _bumpPlayGeneration();
     // 不在这里预先 pause：一旦后续加载/等锁失败并提前 return，播放器会被
     // 永久留在暂停态（用户看到「点歌后停住、不跳转」）。seek 到目标音源后
     // 末尾的 play() 足以开始播放，无需预先暂停。
@@ -1311,7 +1312,7 @@ class AudioService {
 
   Future<void> playByBvids(List<String> bvids, {int index = 0}) async {
     if (bvids.isEmpty) return;
-    final gen = ++_playGeneration;
+    final gen = _bumpPlayGeneration();
 
     // getMetas 会跳过缺元数据的 bvid，srcs 可能短于 bvids 且其后条目
     // 整体前移：按 bvid 而非下标定位点击曲目（原实现直接用下标，越界
@@ -1405,7 +1406,7 @@ class AudioService {
   }
 
   Future<void> playLocalAudio(String bvid, int cid) async {
-    final gen = ++_playGeneration;
+    final gen = _bumpPlayGeneration();
     final cachedSource = await DatabaseManager.getLocalAudio(bvid, cid);
     if (cachedSource == null || _isStalePlay(gen)) {
       return;
@@ -1444,7 +1445,7 @@ class AudioService {
     _logger.info(
         'Playing ${tracks.length} local tracks from index $index (shuffle=$shuffle)');
     final srcs = tracks.map(LocalMusicService.buildSource).toList();
-    final gen = ++_playGeneration;
+    final gen = _bumpPlayGeneration();
     if (!await _waitMutationFree() || _isStalePlay(gen)) return;
     _hijacking = true;
     try {

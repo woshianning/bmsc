@@ -1,3 +1,25 @@
+# 2.3.8
+- feat 搜索框支持直接粘贴 B 站链接/合集回车解析，键盘回车键显示「搜索」，412 风控等服务端错误直接透出
+- feat 「我的收藏夹」与「收藏的收藏夹」支持批量选中隐藏及分区折叠；主页顶栏入口支持自定义
+- feat 下载导出改为「歌名 - 歌手.m4a」并内嵌歌名/歌手/封面元数据，中断自动尝试备用地址
+- feat 播放恢复接入 AudioRecoveryPolicy：1/2/4 秒退避、最多 3 次、切歌代际失效、稳定播放清零，统一 Source error 与进度停滞恢复
+- fix 全平台播放卡死家族：Source error 自动重建续播、进度停滞 watchdog、guarded seek 超时、加载中 seek 等待、切歌无反应与进度冻结
+- fix 启动恢复态在点击播放前显示错误曲目/进度：显式 load() 激活初始序号与位置，恢复态屏蔽重放事件
+- fix 播放位置与当前歌曲保存错乱：切歌原子写序号与进度，savePlaylist 真正 await 内部落盘
+- fix 批量预取风暴与缓存暴涨：降低预取规模、静音占位源、64MB 宣告长度上限与真实时长回填、cid 懒解析
+- fix 歌曲时长偏短：截断响应防护与宣告长度上限下的真实时长置换
+- fix 评论/收藏查询 aid=0 无意义请求与重复评论；详情页歌手名点击无反应时按 bvid 补拉 owner.mid
+- fix 老视频无 DASH 仅 durl 流点播卡住，补 durl 回退解析与流畅 360P 音质标签
+- fix Windows cpp_client_wrapper 缺失导致 C1083：36 个 wrapper 源文件入库，CMake 构建前检查并自动恢复
+- fix Windows release 编译与启动：桌面端 FFI 初始化、sqlite3 动态库打包、just_audio 平台方法空实现包装
+- fix macOS 时长截断与通知权限、iOS 播放稳定性；锁定音频后端依赖边界，规避 just_audio_media_kit 冲突
+- fix debug 模式下 Logger 与 zone print hook 重入导致控制器异常；日志流订阅幂等与安全关闭
+- fix 搜索建议防抖与空关键词保护、剪贴板链接误当关键词搜索、B 站风控页面字段类型漂移
+- fix 下载失败收尾清理（in-flight 占位、.part 残留、锁泄漏），避免等待同曲的实例永久挂死
+- refactor 移除 B 站播放历史上报、匿名使用统计与反馈页/服务/Worker，不上传用户数据
+- perf 封面描边与投影、弹出菜单样式统一；Windows 应用图标按 assets/icon.png 刷新
+- test 新增 AudioRecoveryPolicy、日志重入、下载失败收尾、durl 回退、MP4 元数据、收藏夹多选等回归测试
+
 # 2.2.3
 - fix 数据库升级致命错误：迁移分支按降序执行，v5 及更早版本的库升级必崩且每次启动重试都崩——重排为升序
 - fix 桌面端误删已完成下载：缓存孤儿文件清扫只认缓存表不认下载表，下载目录配到用户级 Documents 时启动即被当孤儿删除
